@@ -6,6 +6,49 @@
 
 ## 快速开始
 
+### 内存快照差分（App 内）
+
+更新 `KcDebugTool/memory_graph` 后，长按调试悬浮按钮选择「内存快照差分」，
+或在现有内存图查询页点击同名按钮。单独集成也可调用：
+
+```objc
+[MemoryGraphManager openMemorySnapshotsFrom:self];
+```
+
+1. 输入类名前缀（例如 `App.Feature`，多个前缀以逗号分隔；空为全部），拍基线。
+2. 关闭报告，操作业务页面并退出，等待异步清理完成，再打开报告拍快照并比较。
+3. 重复操作和拍快照，至少三个样本后列出每轮数量都增加的类。
+4. 查看每类数量/分配块字节变化、新增/消失/匹配地址；点击新增地址可按现有流程
+   重新扫描当前引用与循环链。每类界面最多展示 30 个新增地址。
+5. 分享 HTML 时同时保留内嵌的完整快照 JSON。历史在当前进程中保留，关闭报告不会清空；
+   最多保留基线与最近七个样本，「清空」或重拍基线会重置历史。
+
+报告不持有被测对象。地址可复用，匹配地址不代表同一对象；新增地址也不等于
+精确分配次数。字节是已识别对象的 malloc 块大小，不包含完整 retained size。
+扫描是运行中的堆观察，不是暂停所有线程的一致性快照。连续增长是排查候选，
+不是泄漏证明；当前没有采集分配栈。全部对象模式会包含调试工具和系统自身的变化，
+建议筛选业务类型。引用查询是在点击时重新观察，可能与历史快照不同。
+
+程序化接口（在后台串行队列调用 capture）：
+
+```swift
+let baseline = KcMemorySnapshots.capture(label: "操作前", classPrefixes: ["App.Feature"])
+// 执行业务操作并等待清理后，再捕获一次。
+let current = KcMemorySnapshots.capture(label: "操作后", classPrefixes: ["App.Feature"])
+let diff = try baseline.compare(to: current)
+try KcMemorySnapshots.export(current, to: jsonURL)
+let restored = try JSONDecoder().decode(KcMemorySnapshot.self, from: Data(contentsOf: jsonURL))
+let growing = try KcMemoryGrowth.growingClasses(in: [baseline, current, thirdSnapshot])
+```
+
+快照包含进程会话 ID、唯一 ID、时间、标签和筛选条件。比较时拒绝跨进程会话、
+不同筛选范围，避免将不相容的扫描解释成增长。
+
+验证：`bash KcDebugTool/Classes/memory-graph/Tests/run-snapshots.sh`，覆盖数量/字节差分、
+地址复用、持续增长/平台期、筛选与进程隔离、JSON 往返、真实堆捕获与对象释放。
+
+### 命令行内存图
+
 ```bash
 # 编译（macOS，无需 Xcode 工程）
 swiftc -O -o mgtool Sources/MemoryGraphCore.swift Sources/main.swift

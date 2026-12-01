@@ -12,6 +12,98 @@ import Darwin
 @objc(MemoryGraphManager)
 @objcMembers
 public class MemoryGraphManager: NSObject {
+    private static let snapshotQueue = DispatchQueue(label: "KcDebugTool.memorySnapshots", qos: .userInitiated)
+    // Access only on snapshotQueue. Baseline plus seven recent samples bounds retained history.
+    private static var snapshotHistory: [KcMemorySnapshot] = []
+    private static var snapshotSequence = 0
+
+    @objc(openMemorySnapshotsFrom:)
+    public class func openMemorySnapshots(from viewController: UIViewController) {
+        DispatchQueue.main.async { [weak viewController] in
+            guard let viewController = viewController else { return }
+            let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("memory_snapshots_\(UUID().uuidString).html")
+            do { try Data(initialQueryHTML().utf8).write(to: url, options: .atomic) }
+            catch {
+                let alert = UIAlertController(title: "快照页打开失败", message: error.localizedDescription, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "好", style: .default))
+                viewController.present(alert, animated: true)
+                return
+            }
+            let browser = MGWKWebViewController(localURL: url)
+            // History belongs to snapshotQueue, including the initial rendering.
+            snapshotQueue.async { [weak browser] in
+                let filter = snapshotHistory.first?.classPrefixes.joined(separator: ",") ?? ""
+                let html = snapshotHTML(message: "", filter: filter)
+                DispatchQueue.main.async { [weak browser] in
+                    guard let browser = browser else { return }
+                    browser.showGeneratedHTML(html, requestNumber: browser.beginLookup())
+                }
+            }
+            viewController.present(UINavigationController(rootViewController: browser), animated: true)
+        }
+    }
+
+    fileprivate class func snapshotAction(_ action: String, filter: String,
+                                         from controller: MGWKWebViewController) {
+        let request = controller.beginLookup()
+        snapshotQueue.async { [weak controller] in
+            var message = ""
+            if action == "reset" { snapshotHistory.removeAll(); snapshotSequence = 0; message = "快照已清空" }
+            else if action != "show" {
+                let prefixes = filter.split(separator: ",").map {
+                    String($0).trimmingCharacters(in: .whitespacesAndNewlines)
+                }.filter { !$0.isEmpty }.sorted()
+                if action == "baseline" { snapshotHistory.removeAll(); snapshotSequence = 0 }
+                if let baseline = snapshotHistory.first, baseline.classPrefixes != Array(Set(prefixes)).sorted() {
+                    message = "筛选条件已改变，请重新拍基线。"
+                } else if action == "compare" && snapshotHistory.isEmpty {
+                    message = "请先拍基线，操作业务页面后再回来拍快照。"
+                } else {
+                    snapshotSequence += 1
+                    let snapshot = KcMemorySnapshots.capture(label: "样本 \(snapshotSequence)", classPrefixes: prefixes)
+                    snapshotHistory.append(snapshot)
+                    if snapshotHistory.count > 8 { snapshotHistory.remove(at: 1) }
+                }
+            }
+            let effectiveFilter = action == "show" ? (snapshotHistory.first?.classPrefixes.joined(separator: ",") ?? filter) : filter
+            let html = snapshotHTML(message: message, filter: effectiveFilter)
+            DispatchQueue.main.async { [weak controller] in
+                controller?.showGeneratedHTML(html, requestNumber: request)
+            }
+        }
+    }
+
+    private class func snapshotHTML(message: String, filter: String) -> String {
+        var content = "<p>\(escapeHTML(message))</p>"
+        if let baseline = snapshotHistory.first, let current = snapshotHistory.last {
+            content += "<p>基线 \(baseline.objects.count) 个对象 → 当前 \(current.objects.count) 个对象；保留 \(snapshotHistory.count) 个样本，最近扫描 \(String(format: "%.2f", current.scanDuration)) 秒。</p>"
+            if let diff = try? baseline.compare(to: current) {
+                let growing = (try? KcMemoryGrowth.growingClasses(in: snapshotHistory)) ?? []
+                content += "<p>连续增长候选：\(escapeHTML(growing.joined(separator: ", ")))</p><table><tr><th>类</th><th>数量</th><th>字节变化</th><th>新增地址（点击查当前引用）</th></tr>"
+                for row in diff.classes where row.countDelta != 0 || !row.added.isEmpty || !row.removed.isEmpty {
+                    let addresses = row.added.prefix(30).map { object in
+                        let address = "0x" + String(object.address, radix: 16)
+                        return "<button onclick=\"mgLookupAddress('\(address)')\">\(address)</button>"
+                    }.joined(separator: " ")
+                    content += "<tr><td>\(escapeHTML(row.className))</td><td>\(row.beforeCount) → \(row.afterCount) (\(row.countDelta))</td><td>\(row.bytesDelta)</td><td>\(addresses)<p>新增 \(row.added.count)，消失 \(row.removed.count)，匹配地址 \(row.matchingAddressCount)</p></td></tr>"
+                }
+                content += "</table>"
+            }
+            if let data = try? JSONEncoder().encode(snapshotHistory), let json = String(data: data, encoding: .utf8) {
+                content += "<details><summary>快照 JSON（随 HTML 一起分享）</summary><pre style='white-space:pre-wrap'>\(escapeHTML(json))</pre></details>"
+            }
+        }
+        return """
+        <!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>body{font:14px -apple-system;padding:16px;background:#f2f3f5}section{background:white;padding:12px;margin:12px 0}td,th{padding:8px;text-align:left;border-bottom:1px solid #ddd}table{width:100%;overflow-wrap:anywhere}button,input{padding:8px}pre{max-height:300px;overflow:auto}</style><body>
+        \(lookupBarHTML())<section><h1>内存快照差分</h1><p>返回业务页面执行操作，再打开本页拍快照。筛选为类名前缀，可逗号分隔。</p>
+        <input id="mgSnapshotFilter" value="\(escapeHTML(filter))" placeholder="App.MyClass（空为全部）">
+        <button onclick="mgSnapshot('baseline')">重拍基线</button><button onclick="mgSnapshot('compare')">拍快照并比较</button><button onclick="mgSnapshot('reset')">清空</button>
+        <p>地址可能被复用；匹配地址不代表同一对象。字节为已识别对象的分配块大小，不含完整持有内存。连续增长和引用边均是诊断线索，不是泄漏证明。每类最多展示 30 个新增地址，JSON 保留全部。超过 8 个样本后保留基线与最近 7 个，增长趋势仅针对保留样本。</p>\(content)</section>
+        <script>function mgSnapshot(a){if(window.webkit){document.getElementById('mgLookupStatus').textContent='正在处理快照…';window.webkit.messageHandlers.memoryLookup.postMessage({snapshot:a,filter:document.getElementById('mgSnapshotFilter').value})}}</script></body></html>
+        """
+    }
     /// 直接打开查询页，不预先扫描。用户在网页输入对象地址、类地址或类名后再查询。
     /// Objective-C: [MemoryGraphManager openMemoryGraphFrom:self];
     @objc(openMemoryGraphFrom:)
@@ -229,6 +321,7 @@ public class MemoryGraphManager: NSObject {
         <section style="background:#fff;padding:12px;border-radius:10px;margin-bottom:12px">
           <input id="mgQuery" type="text" value="\(escapeHTML(initialValue))" placeholder="对象地址 / 类地址 / 类名（可省略 Swift 模块名）" style="width:75%;box-sizing:border-box">
           <button onclick="mgLookup()">查询</button>
+          <button onclick="if(window.webkit)window.webkit.messageHandlers.memoryLookup.postMessage({snapshot:'show',filter:''})">内存快照差分</button>
           <div id="mgLookupStatus" style="color:#868e96;font-size:12px;margin-top:6px"></div>
         </section>
         <script>
@@ -977,7 +1070,13 @@ private final class MGWeakScriptMessageHandler: NSObject, WKScriptMessageHandler
 
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
-        guard let owner = owner, let query = message.body as? String else { return }
+        guard let owner = owner else { return }
+        if let body = message.body as? [String: String], let action = body["snapshot"],
+           ["show", "baseline", "compare", "reset"].contains(action) {
+            MemoryGraphManager.snapshotAction(action, filter: body["filter"] ?? "", from: owner)
+            return
+        }
+        guard let query = message.body as? String else { return }
         MemoryGraphManager.lookupMemoryQuery(query, from: owner)
     }
 }
