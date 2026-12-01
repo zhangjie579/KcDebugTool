@@ -78,7 +78,7 @@ TODO: Add long description of the pod here.
       ss.frameworks = 'UIKit'
       ss.dependency 'KcDebugTool/model'
       ss.dependency 'KcDebugTool/autoLayout'
-#      m.dependency 'TrampolineHook'
+#      ss.dependency 'TrampolineHook'
   end
   
   s.subspec 'MachO' do |ss|
@@ -94,6 +94,23 @@ TODO: Add long description of the pod here.
   end
   
   # 全部依赖了
+  s.subspec 'deadlock' do |ss|
+      ss.source_files = 'KcDebugTool/Classes/deadlock/*.{h,m}'
+      ss.public_header_files = 'KcDebugTool/Classes/deadlock/KcDeadlockMonitor.h', 'KcDebugTool/Classes/deadlock/KcTrackedLock.h'
+      ss.private_header_files = 'KcDebugTool/Classes/deadlock/KcDeadlockInternal.h', 'KcDebugTool/Classes/deadlock/KcThreadSampler.h'
+      ss.frameworks = 'Foundation'
+      ss.requires_arc = true
+  end
+
+  # 自动采集 Swift Concurrency 调度事件，仅 DEBUG 自动启用。
+  s.subspec 'concurrency' do |ss|
+      ss.source_files = 'KcDebugTool/Classes/concurrency/*.{h,m}'
+      ss.public_header_files = 'KcDebugTool/Classes/concurrency/KcConcurrencyMonitor.h'
+      ss.frameworks = 'Foundation', 'UIKit'
+      ss.requires_arc = true
+      ss.dependency 'fishhook'
+  end
+
   s.subspec 'DebugTool' do |d|
       d.source_files = 'KcDebugTool/Classes/DebugTool/**/*'
       d.frameworks = 'UIKit'
@@ -102,7 +119,9 @@ TODO: Add long description of the pod here.
       d.dependency 'KcDebugTool/View'
       d.dependency 'KcDebugTool/MachO'
       d.dependency 'KcDebugTool/autoLayout'
-#      m.dependency 'TrampolineHook'
+      d.dependency 'KcDebugTool/deadlock'
+      d.dependency 'KcDebugTool/concurrency'
+#      d.dependency 'TrampolineHook'
   end
   
   s.subspec 'lldb' do |ss|
