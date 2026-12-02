@@ -858,6 +858,23 @@ enum SwiftMachOInvoker {
             }
             if let element = mangledTypeName(from: inner) { return "Say\(element)G" }
         }
+        // 自定义 nominal type 的拼写包含模块和类型种类；从已加载的 descriptor 取真实
+        // metadata，再让 runtime 生成 mangling，供 Array/Optional 等泛型递归组合。
+        if let record = SEMachOSymbolResolver.swiftTypeMetadataRecord(named: text),
+           record["isGeneric"] as? Bool == false,
+           let accessor = (record["accessor"] as? NSNumber)?.uintValue,
+           accessor != 0,
+           let output = try? SEMachOSymbolResolver.invokeAddress(
+               accessor, context: 0,
+               generalWords: [NSNumber(value: UInt64(0xff))], floatingWords: []),
+           let address = output["general"]?.first?.uintValue,
+           let pointer = UnsafeRawPointer(bitPattern: address) {
+            if #available(iOS 14.0, *) {
+                return Swift._mangledTypeName(unsafeBitCast(pointer, to: Any.Type.self))
+            } else {
+                // Fallback on earlier versions
+            }
+        }
         return nil
     }
 
