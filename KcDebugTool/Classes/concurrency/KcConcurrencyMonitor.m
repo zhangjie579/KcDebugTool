@@ -4,7 +4,7 @@
 #import <pthread.h>
 #import <stdatomic.h>
 #import <time.h>
-#import "fishhook.h"
+#import <fishhook/fishhook.h>
 
 // Swift runtime hook signatures use swiftcc, NOT the C calling convention.
 // Source: swift-6.2-RELEASE/include/swift/Runtime/ConcurrencyHooks.def.
