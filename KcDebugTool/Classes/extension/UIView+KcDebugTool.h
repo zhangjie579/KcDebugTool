@@ -49,6 +49,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// log view层级下丢失lessThanOrEqual约束的classType类型的view
 - (nullable NSString *)kc_log_missMaxHorizontalConstraintViewHierarchyWithClassType:(Class)classType;
 
+/// 检查自身及全部子视图中的 UILabel，标记缺少最大宽度限制的标签，并集中输出其内存地址。
+/// 宽度上限包括有效的 width <= / == 约束，或同时限制两侧的水平约束。
+/// 后台线程调用时返回 nil。
+- (nullable NSArray<UILabel *> *)kc_markLabelsMissingMaxWidthConstraint;
+
 #pragma mark - 属性
 
 /// 查找属性信息

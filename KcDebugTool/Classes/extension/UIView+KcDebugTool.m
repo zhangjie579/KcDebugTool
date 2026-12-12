@@ -16,6 +16,87 @@
 @import KcDebugSwift;
 
 static const void *kc_outOfSuperviewBorderKey = &kc_outOfSuperviewBorderKey;
+static const void *kc_missingMaxWidthBorderKey = &kc_missingMaxWidthBorderKey;
+
+static void kc_setDiagnosticBorder(UIView *view, const void *key, UIColor *color, BOOL visible) {
+    CALayer *border = objc_getAssociatedObject(view, key);
+    if (!visible) {
+        [border removeFromSuperlayer];
+        return;
+    }
+    if (!border) {
+        border = [CALayer layer];
+        border.borderColor = color.CGColor;
+        border.borderWidth = 2;
+        objc_setAssociatedObject(view, key, border, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    border.frame = view.bounds;
+    [view.layer addSublayer:border];
+}
+
+static UIView *kc_layoutItemView(id item) {
+    if ([item isKindOfClass:UIView.class]) {
+        return item;
+    }
+    if ([item isKindOfClass:UILayoutGuide.class]) {
+        return ((UILayoutGuide *)item).owningView;
+    }
+    return nil;
+}
+
+static BOOL kc_labelHasMaximumWidthConstraint(UILabel *label) {
+    BOOL hasLeadingBound = NO;
+    BOOL hasTrailingBound = NO;
+    // 约束通常安装在两个视图的共同祖先上，不能只读 label.constraints。
+    for (UIView *owner = label; owner; owner = owner.superview) {
+        for (NSLayoutConstraint *constraint in owner.constraints) {
+            if (!constraint.isActive || constraint.priority < UILayoutPriorityDefaultHigh) {
+                continue;
+            }
+            BOOL labelIsFirst = constraint.firstItem == label;
+            BOOL labelIsSecond = constraint.secondItem == label;
+            if (!labelIsFirst && !labelIsSecond) {
+                continue;
+            }
+            if (labelIsFirst && labelIsSecond) {
+                continue;
+            }
+            NSLayoutAttribute attribute = labelIsFirst ? constraint.firstAttribute : constraint.secondAttribute;
+            NSLayoutRelation relation = constraint.relation;
+            if (attribute == NSLayoutAttributeWidth) {
+                if (relation == NSLayoutRelationEqual ||
+                    (labelIsFirst && relation == NSLayoutRelationLessThanOrEqual) ||
+                    (labelIsSecond && relation == NSLayoutRelationGreaterThanOrEqual)) {
+                    return YES;
+                }
+                continue;
+            }
+
+            id otherItem = labelIsFirst ? constraint.secondItem : constraint.firstItem;
+            UIView *otherView = kc_layoutItemView(otherItem);
+            if (!otherView || otherView == label || ![label isDescendantOfView:otherView]) {
+                continue;
+            }
+            if (attribute == NSLayoutAttributeLeading || attribute == NSLayoutAttributeLeft) {
+                if (relation == NSLayoutRelationEqual ||
+                    (labelIsFirst && relation == NSLayoutRelationGreaterThanOrEqual) ||
+                    (labelIsSecond && relation == NSLayoutRelationLessThanOrEqual)) {
+                    hasLeadingBound = YES;
+                }
+            } else if (attribute == NSLayoutAttributeTrailing || attribute == NSLayoutAttributeRight) {
+                if (relation == NSLayoutRelationEqual ||
+                    (labelIsFirst && relation == NSLayoutRelationLessThanOrEqual) ||
+                    (labelIsSecond && relation == NSLayoutRelationGreaterThanOrEqual)) {
+                    hasTrailingBound = YES;
+                }
+            }
+            if (hasLeadingBound && hasTrailingBound) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
 
 @implementation UIView (KcDebugTool)
 
@@ -183,6 +264,34 @@ static const void *kc_outOfSuperviewBorderKey = &kc_outOfSuperviewBorderKey;
     [KcLogParamModel logWithKey:@"constraint - 缺少lessThanOrEqual" format:@"%@", string];
     
     return string;
+}
+
+- (nullable NSArray<UILabel *> *)kc_markLabelsMissingMaxWidthConstraint {
+    if (![NSThread isMainThread]) {
+        [KcLogParamModel logWithKey:@"⚠️最大宽度检查" format:@"请在主线程调用 kc_markLabelsMissingMaxWidthConstraint"];
+        return nil;
+    }
+    NSMutableArray<UILabel *> *missingLabels = [NSMutableArray array];
+    NSMutableArray<UIView *> *pendingViews = [NSMutableArray arrayWithObject:self];
+    while (pendingViews.count > 0) {
+        UIView *view = pendingViews.lastObject;
+        [pendingViews removeLastObject];
+        if ([view isKindOfClass:UILabel.class]) {
+            BOOL missing = !kc_labelHasMaximumWidthConstraint((UILabel *)view);
+            kc_setDiagnosticBorder(view, kc_missingMaxWidthBorderKey, UIColor.orangeColor, missing);
+            if (missing) {
+                [missingLabels addObject:(UILabel *)view];
+            }
+        }
+        [pendingViews addObjectsFromArray:view.subviews];
+    }
+
+    NSMutableArray<NSString *> *addresses = [NSMutableArray arrayWithCapacity:missingLabels.count];
+    for (UILabel *label in missingLabels) {
+        [addresses addObject:[NSString stringWithFormat:@"%p", label]];
+    }
+    [KcLogParamModel logWithKey:@"缺少最大宽度限制的 UILabel" format:@"共 %lu 个，内存地址: %@", (unsigned long)missingLabels.count, [addresses componentsJoinedByString:@", "]];
+    return missingLabels;
 }
 
 /// 查找属性信息
@@ -476,20 +585,12 @@ static const void *kc_outOfSuperviewBorderKey = &kc_outOfSuperviewBorderKey;
         UIView *parent = view.superview;
         CGRect rectInParent = [view convertRect:view.bounds toView:parent];
         BOOL contained = CGRectContainsRect(parent.bounds, rectInParent);
-        CALayer *border = objc_getAssociatedObject(view, kc_outOfSuperviewBorderKey);
         if (!contained) {
             allContained = NO;
-            if (!border) {
-                border = [CALayer layer];
-                border.borderColor = UIColor.redColor.CGColor;
-                border.borderWidth = 2;
-                objc_setAssociatedObject(view, kc_outOfSuperviewBorderKey, border, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-            border.frame = view.bounds;
-            [view.layer addSublayer:border];
+            kc_setDiagnosticBorder(view, kc_outOfSuperviewBorderKey, UIColor.redColor, YES);
             [KcLogParamModel logWithKey:@"❌超出父视图" format:@"view: %@, 在父视图中的范围: %@, parent: %@, bounds: %@", view, NSStringFromCGRect(rectInParent), parent, NSStringFromCGRect(parent.bounds)];
-        } else if (border) {
-            [border removeFromSuperlayer];
+        } else {
+            kc_setDiagnosticBorder(view, kc_outOfSuperviewBorderKey, UIColor.redColor, NO);
         }
     }
     return allContained;
