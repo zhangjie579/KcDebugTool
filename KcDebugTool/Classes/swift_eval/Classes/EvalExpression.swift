@@ -5,7 +5,7 @@ import Foundation
 /// ```
 /// 程序     := 表达式 (';' 表达式)* ';'?
 /// 表达式   := 主体 ('.' 成员 [ '(' 实参 ')' ])* [ '=' 表达式 ]
-/// 主体     := 标识符 | 标识符 '(' 实参 ')' | 字面量 | 数组/字典 | '(' 表达式 ')'
+/// 主体     := '.' 标识符 | 标识符 | 标识符 '(' 实参 ')' | 字面量 | 数组/字典 | '(' 表达式 ')'
 /// 实参     := (标识符 ':')? 表达式 (',' ...)*
 /// ```
 ///
@@ -28,6 +28,7 @@ struct EvalCallArgument {
 indirect enum EvalNode {
     case literal(EvalValue, Int)
     case identifier(String, Int)
+    case implicitMember(String, Int)
     case construct(String, [EvalCallArgument], Int)
     case member(EvalNode, String, isCall: Bool, [EvalCallArgument], Int)
     case assignment(EvalNode, EvalNode, Int)
@@ -325,6 +326,14 @@ struct EvalParser {
     /// 解析标识符/构造、标量、集合或括号表达式；布尔和 nil 在此归一为字面量节点。
     private mutating func parsePrimary() throws -> EvalNode {
         let start = offset
+        // 前导点省略了类型，留给求值器根据调用上下文解析。
+        if match(".") {
+            guard case .identifier(let name) = current.kind else {
+                throw syntaxError("前导点后需要成员名")
+            }
+            advance()
+            return .implicitMember(name, start)
+        }
         switch current.kind {
         case .identifier(let name):
             advance()

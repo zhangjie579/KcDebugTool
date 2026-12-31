@@ -305,6 +305,8 @@ public enum SwiftEval {
         switch node {
         case .literal(let value, _):
             return .value(value.anyValue)
+        case .implicitMember(let name, let offset):
+            throw EvalError(kind: .argument, message: "第 \(offset) 个字符：无法推断 .\(name) 的类型，请写完整表达式")
         case .identifier(let name, let offset):
             return try resolveRoot(name, offset: offset)
         case .construct(let name, let arguments, let offset):
@@ -326,6 +328,19 @@ public enum SwiftEval {
             // 才折叠成带命名空间的类型，避免把普通对象属性误判为类型名。
             if case .identifier(let namespace, _) = base {
                 let qualifiedName = namespace + "." + name
+                // Foundation 的嵌套类型和 Swift 属性名不一定能从运行时符号中发现。
+                if !registry.hasRoot(named: namespace) {
+                    if qualifiedName == "NotificationCenter.default", !isCall {
+                        return .value(NotificationCenter.default)
+                    }
+                    if qualifiedName == "Notification.Name", isCall {
+                        let values = try evaluateArguments(arguments)
+                        guard values.labels == ["_"] || values.labels == ["rawValue"] else {
+                            throw EvalError(kind: .argument, message: "Notification.Name 需要一个字符串参数，可带 rawValue 标签")
+                        }
+                        return .value(Notification.Name(rawValue: try values.cast(at: 0, as: String.self)))
+                    }
+                }
                 let isKnownType = SwiftMachOInvoker.hasType(named: qualifiedName) ||
                     ObjectiveCEvalBridge.findClass(named: qualifiedName) != nil
                 if isKnownType {
@@ -445,6 +460,14 @@ public enum SwiftEval {
     /// 这种「写成类名调用、实际是实例方法」的表达式也能跑通。
     private static func invokeMember(_ box: EvalBox, name: String, isCall: Bool,
                                      arguments: [EvalCallArgument], offset: Int) throws -> EvalBox {
+        var arguments = arguments
+        // 仅在通知名参数中按同名 rawValue 展开简写，异名通知需显式传 Notification.Name。
+        if case .value(let receiver) = box, receiver is NotificationCenter,
+           isCall, name == "post", arguments.map({ $0.label }) == ["name", "object"],
+           case .implicitMember(let member, let offset) = arguments[0].value {
+            let value = EvalValue.object(Notification.Name(rawValue: member))
+            arguments[0] = EvalCallArgument(label: "name", value: .literal(value, offset), offset: arguments[0].offset)
+        }
         let evaluated = try evaluateArguments(arguments)
         switch box {
         case .type(let typeName):
@@ -519,6 +542,18 @@ public enum SwiftEval {
         } else {
             resolvedValue = value
             typeName = EvalValue.shortTypeName(of: value)
+        }
+        // Swift 的 post(name:object:) 与 ObjC 的 postNotificationName:object: 无法按标签直接匹配。
+        if isCall, name == "post", arguments.labels == ["name", "object"],
+           let center = resolvedValue as? NotificationCenter {
+            let notificationName = try arguments.cast(at: 0, as: Notification.Name.self)
+            let sender = try arguments.raw(at: 1)
+            if let address = sender as? EvalObjectAddress {
+                center.post(name: notificationName, object: try ObjectiveCEvalBridge.object(at: address.rawValue).value)
+            } else {
+                center.post(name: notificationName, object: sender)
+            }
+            return .void
         }
         let isClassInstance = Mirror(reflecting: resolvedValue).displayStyle == .class
         if !isCall, let property = commonProperty(of: resolvedValue, name: name) {
