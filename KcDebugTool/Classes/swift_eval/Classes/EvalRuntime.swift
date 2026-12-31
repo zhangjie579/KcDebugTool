@@ -318,6 +318,8 @@ enum ObjectiveCEvalBridge {
     static func findClass(named name: String) -> AnyClass? {
         // 先按完整名 / 短名查 ObjC runtime 名字表。
         if let cls = NSClassFromString(name) { return cls }
+        // Foundation 的 Swift 类型名与 runtime 名不同，避免依赖尾串匹配 NSUserDefaults。
+        if name == "UserDefaults" || name == "Foundation.UserDefaults" { return UserDefaults.self }
         let short = SwiftEvalRegistry.key(name)
         if short != name, let cls = NSClassFromString(short) { return cls }
         // 主可执行名常作为纯 Swift 类的模块前缀；额外模块由调用方配置。
@@ -365,7 +367,7 @@ enum ObjectiveCEvalBridge {
         let resolvable = candidates.filter {
             SwiftMachOInvoker.hasType(named: String(cString: class_getName($0)))
         }
-        return resolvable.first ?? nil
+        return resolvable.count == 1 ? resolvable.first : nil
     }
 
     /// 极宽松尾串兜底：覆盖早期 mangled 前缀（`_TtC18DebugHelperManager19...`）等非常规命名。
@@ -416,7 +418,10 @@ enum ObjectiveCEvalBridge {
         var result: [String] = []
         var currentClass = object_getClass(object)
         while let cls = currentClass {
-            result.append(String(cString: class_getName(cls)))
+            // 嵌套 Swift 类的 runtime 名可能是 _TtCC...，符号查找需要完整的 Swift 类型名。
+            let runtimeName = String(cString: class_getName(cls))
+            if runtimeName.hasPrefix("_Tt") { result.append(String(reflecting: cls)) }
+            result.append(runtimeName)
             currentClass = class_getSuperclass(cls)
         }
         return result
@@ -449,25 +454,6 @@ enum ObjectiveCEvalBridge {
         } catch {
             throw EvalError(kind: .unsupported, message: "ObjC 方法 \(name) 调用失败：\(error.localizedDescription)")
         }
-    }
-
-    /// 仅供 ObjC alloc/init 兜底使用；普通 ObjC 方法统一走 NSInvocation。
-    private static func impPointer(_ imp: IMP) -> UnsafeRawPointer {
-        unsafeBitCast(imp, to: UnsafeRawPointer.self)
-    }
-
-    /// 为固定四参 C 函数签名补齐可选对象位；超过四个参数的 alloc/init 兜底不会走此路径。
-    private static func argument(_ objects: [AnyObject?], _ index: Int) -> AnyObject? {
-        index < objects.count ? objects[index] : nil
-    }
-
-    /// 仅用于 `alloc`/`init` 的小型 IMP 直调。普通方法使用 NSInvocation，以避开多参数和非对象 ABI 风险。
-    private static func invokeObject(_ imp: IMP, target: AnyObject, selector: Selector,
-                                     objects: [AnyObject?]) -> AnyObject? {
-        typealias Function = @convention(c) (AnyObject?, Selector, AnyObject?, AnyObject?, AnyObject?, AnyObject?) -> AnyObject?
-        let function = unsafeBitCast(impPointer(imp), to: Function.self)
-        return function(target, selector, argument(objects, 0), argument(objects, 1),
-                        argument(objects, 2), argument(objects, 3))
     }
 
     /// 沿继承链查找参数数、名称和标签均兼容的 ObjC Method；精确 selector 优先，多个宽松候选视为歧义。
@@ -549,22 +535,10 @@ enum ObjectiveCEvalBridge {
 
     /// `Type()` 构造 NSObject 子类实例，供实例方法链式调用。
     static func instantiate(cls: AnyClass) throws -> Any? {
-        // 交给 Swift 的构造器调用，ARC 才能正确处理 alloc/init 的 +1 返回语义
-        if let type = cls as? NSObject.Type {
-            return type.init()
-        }
-        let alloc = NSSelectorFromString("alloc")
-        let initialize = NSSelectorFromString("init")
-        guard let allocMethod = class_getClassMethod(cls, alloc),
-              let initMethod = class_getInstanceMethod(cls, initialize) else { return nil }
-        // 分两次 IMP 直调完成 alloc，再在创建出的对象上完成 init。
-        let created = invokeObject(method_getImplementation(allocMethod),
-                                   // 与类方法分派相同，必须走正常桥接，不能把 metatype bitcast 为对象。
-                                   target: cls as AnyObject,
-                                   selector: alloc, objects: [])
-        guard let created = created else { return nil }
-        return invokeObject(method_getImplementation(initMethod), target: created,
-                            selector: initialize, objects: [])
+        guard class_getClassMethod(cls, NSSelectorFromString("alloc")) != nil,
+              class_getInstanceMethod(cls, NSSelectorFromString("init")) != nil else { return nil }
+        let value = try SEMachOSymbolResolver.instantiateClass(cls)
+        return value is NSNull ? nil : value
     }
 
     /// 沿实际 isa 的继承链判断目标是否是「ObjC runtime 明确声明的 @property」。
@@ -578,15 +552,5 @@ enum ObjectiveCEvalBridge {
             currentClass = class_getSuperclass(cls)
         }
         return false
-    }
-
-    /// KVC 读属性；先用 responds(to:) 挡掉不存在的 key，避免 NSUnknownKeyException 终止进程。
-    /// 通过 KVC 读取已响应 getter 的 NSObject 属性；只作为兼容回退，计算属性优先走 Swift 符号 getter。
-    /// 调用方需先用 hasDeclaredProperty 确认它确实是声明过的 @property，避免误触发普通方法的副作用。
-    static func property(object: AnyObject, name: String) -> Any? {
-        guard let nsObject = object as? NSObject,
-              // 先用 responds(to:) 挡掉不存在的 key，避免 NSUnknownKeyException 终止进程。
-              nsObject.responds(to: NSSelectorFromString(name)) else { return nil }
-        return nsObject.value(forKey: name)
     }
 }

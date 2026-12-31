@@ -105,6 +105,9 @@ public enum EvalValue {
         }
         let encoding = String(cString: number.objCType)
         switch encoding {
+        case "Q" where number.uint64Value > UInt64(Int64.max):
+            // 保留完整无符号值，避免大 UID 被解释成负数。
+            self = .object(number.uint64Value)
         case "f", "d":
             self = .double(number.doubleValue)
         case "c", "C", "s", "S", "i", "I", "l", "L", "q", "Q", "B":
@@ -187,7 +190,11 @@ public enum EvalValue {
                 throw EvalError(kind: .argument, message: "对象地址超出 Int 范围")
             }
             return number
-        case .double(let number): return Int(number)
+        case .double(let number):
+            guard let integer = Int(exactly: number.rounded(.towardZero)) else {
+                throw EvalError(kind: .argument, message: "浮点数超出 Int 范围")
+            }
+            return integer
         case .bool(let flag): return flag ? 1 : 0
         case .string(let text):
             guard let number = Int(text.trimmingCharacters(in: .whitespaces), radix: 10)
@@ -267,7 +274,7 @@ public enum EvalValue {
         case .address(let address): return NSNumber(value: address)
         case .double(let number): return NSNumber(value: number)
         case .string(let text): return text as NSString
-        case .array(let items): return items.compactMap { $0.objcObject } as NSArray
+        case .array(let items): return items.map { $0.objcObject ?? NSNull() } as NSArray
         case .dictionary(let items):
             var result: [String: AnyObject] = [:]
             for (key, item) in items { result[key] = item.objcObject ?? NSNull() }
@@ -291,6 +298,11 @@ public enum EvalValue {
 
     /// 以指定预算格式化值。对象先生成安全 JSON 树，再按 IDE/LLDB 常见格式呈现字段。
     public func displayText(maxDepth: Int, maxItems: Int) -> String {
+        displayText(tree: jsonObject(maxDepth: maxDepth, maxItems: maxItems))
+    }
+
+    /// 调试页同时展示文本和 JSON，复用同一次遍历，避免重复触发对象反射。
+    func displayText(tree: Any) -> String {
         switch self {
         case .null:
             return "nil"
@@ -306,10 +318,8 @@ public enum EvalValue {
             return "\"" + text + "\""
         case .array, .dictionary:
             // 容器先生成安全 JSON 树，再按缩进序列化输出。
-            let json = jsonObject(maxDepth: maxDepth, maxItems: maxItems)
-            return Self.prettyJSON(json)
+            return Self.prettyJSON(tree)
         case .object(let value):
-            let tree = jsonObject(maxDepth: maxDepth, maxItems: maxItems)
             if Self.prefersJSONDisplay(value) { return Self.prettyJSON(tree) }
             return Self.ideDisplay(value: value, tree: tree)
         }
@@ -346,7 +356,11 @@ public enum EvalValue {
             if text.hasPrefix("…（") || text.hasPrefix("↩︎（") || text.hasPrefix("<") { return text }
             return "\"" + text + "\""
         }
-        if let number = value as? NSNumber { return EvalValue(number: number).displayText }
+        if let number = value as? NSNumber {
+            let scalar = EvalValue(number: number)
+            if case .object = scalar { return number.stringValue }
+            return scalar.displayText
+        }
         if let array = value as? [Any] { return ideArray(array, level: level) }
         if let dictionary = value as? [String: Any] {
             return ideDictionary(dictionary, level: level, fallbackType: fallbackType)
@@ -474,7 +488,9 @@ public enum EvalValue {
         if let text = value as? String { return text }
         if value is NSNull { return NSNull() }
         if let number = value as? NSNumber {
-            return EvalValue(number: number).jsonObject(context: context, depth: depth)
+            let scalar = EvalValue(number: number)
+            if case .object = scalar { return number }
+            return scalar.jsonObject(context: context, depth: depth)
         }
         if let flag = value as? Bool { return NSNumber(value: flag) }
         if let number = value as? Int { return NSNumber(value: number) }
@@ -616,7 +632,7 @@ public enum EvalValue {
         /// 创建单次 JSON 遍历的预算和身份集合；每次公开 jsonObject 调用都必须使用新实例。
         init(maxDepth: Int, maxItems: Int) {
             self.maxDepth = min(max(maxDepth, 1), EvalValue.maximumDisplayDepth)
-            self.maxItems = max(maxItems, 1)
+            self.maxItems = min(max(maxItems, 1), Int.max - 1)
         }
     }
 }

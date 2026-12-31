@@ -21,7 +21,7 @@ public final class SwiftEvalHTTPServer {
     /// 进程级 HTTP 服务实例；共享同一个监听 socket，重复 `start` 不会创建第二个服务。
     public static let shared = SwiftEvalHTTPServer()
 
-    private var port: UInt16 = 16817
+    private var port: UInt16 = 0
     private var serverFD: Int32 = -1
     private var acceptThread: Thread?
     private let stateLock = NSLock()
@@ -40,16 +40,20 @@ public final class SwiftEvalHTTPServer {
     private init() {}
 
     /// 当前实际监听端口；未启动为 0。传入 `start(port: 0)` 时此值是系统分配的端口。
-    public private(set) var boundPort: UInt16 = 0
+    public var boundPort: UInt16 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return port
+    }
 
     /// 在后台 accept 线程开始监听。指定端口被占用时仅连续尝试后续端口；`port == 0` 交给系统分配。
     /// 每条连接只读取一个请求并同步处理，避免共享解释器状态的并发竞态，但耗时求值会阻塞后续连接。
     public func start(port: UInt16 = 16817) {
         stateLock.lock()
         if isRunning {
-            let runningPort = boundPort
+            let runningPort = self.port
             stateLock.unlock()
-            NSLog("SwiftEvalHTTPServer 已在端口 \(runningPort) 运行")
+            logAccessURLs(port: runningPort, alreadyRunning: true)
             return
         }
         stateLock.unlock()
@@ -62,28 +66,34 @@ public final class SwiftEvalHTTPServer {
         stateLock.lock()
         if isRunning {
             // 竞态：启动检查后又有别处启动成功，关闭本次 fd 直接退出。
+            let runningPort = self.port
             stateLock.unlock()
             close(binding.fd)
+            logAccessURLs(port: runningPort, alreadyRunning: true)
             return
         }
         serverFD = binding.fd
         isRunning = true
         self.port = binding.port
-        boundPort = binding.port
-        stateLock.unlock()
 
-        // 拉起后台 accept 线程处理连接；256KB 栈足够处理单次 HTTP 请求。
+        // 拉起后台 accept 线程处理连接，线程身份用于区分重启前后的监听循环。
         let thread = Thread { [weak self] in
             self?.acceptLoop()
         }
         thread.name = "SwiftEvalHTTPServer"
-        thread.stackSize = 256 * 1024
         acceptThread = thread
         thread.start()
+        stateLock.unlock()
 
-        // 枚举局域网地址用于日志提示，方便从同一网段访问调试页。
-        let addresses = Self.deviceLANAddresses().map { "http://\($0):\(binding.port)" }
-        NSLog("SwiftEval 已启动：\(addresses.joined(separator: " 或 "))")
+        logAccessURLs(port: binding.port, alreadyRunning: false)
+    }
+
+    /// 每次打开都在锁外重新枚举网卡，避免切换网络后仍提示旧地址。
+    private func logAccessURLs(port: UInt16, alreadyRunning: Bool) {
+        let status = alreadyRunning ? "SwiftEvalHTTPServer 已在端口 \(port) 运行" : "SwiftEval 已启动"
+        let urls = Self.deviceLANAddresses().map { "http://\($0):\(port)" }
+        let detail = urls.isEmpty ? "端口 \(port)，未找到局域网地址" : urls.joined(separator: " 或 ")
+        NSLog("%@：%@", status, detail)
     }
 
     /// 关闭监听 socket 以唤醒 `accept` 循环，并清空运行状态；已开始处理的请求会自然执行到结束。
@@ -93,10 +103,12 @@ public final class SwiftEvalHTTPServer {
             stateLock.unlock()
             return
         }
+        acceptThread = nil
+        shutdown(serverFD, SHUT_RDWR)
         close(serverFD)
         serverFD = -1
         isRunning = false
-        boundPort = 0
+        port = 0
         stateLock.unlock()
         NSLog("SwiftEvalHTTPServer 已停止")
     }
@@ -181,7 +193,7 @@ public final class SwiftEvalHTTPServer {
         while true {
             // 每次循环重新读取 serverFD，stop 关闭后读到 -1 即退出。
             stateLock.lock()
-            let fd = serverFD
+            let fd = acceptThread === Thread.current ? serverFD : -1
             stateLock.unlock()
             guard fd >= 0 else { return }
             var clientAddress = sockaddr()
@@ -193,7 +205,7 @@ public final class SwiftEvalHTTPServer {
                 continue
             }
             // 单连接单请求：处理完即关闭，保持串行语义避免解释器状态竞争。
-            handle(clientFD: clientFD)
+            autoreleasepool { handle(clientFD: clientFD) }
             close(clientFD)
         }
     }
@@ -202,26 +214,79 @@ public final class SwiftEvalHTTPServer {
         let method: String
         let target: String
         let body: String
+        let isForm: Bool
     }
 
     /// 读取单个请求的头和 body，完成最小 HTTP 解析后路由；畸形或超长之外的数据直接断开以保持实现边界。
     private func handle(clientFD: Int32) {
-        // 一次性读取请求（含 head + body），缓冲上限 16KB，超出部分直接断开以保持实现边界。
-        var buffer = [UInt8](repeating: 0, count: 16384)
-        let received = recv(clientFD, &buffer, buffer.count, 0)
-        guard received > 0 else { return }
-        let data = Data(buffer.prefix(Int(received)))
-        guard let text = String(data: data, encoding: .utf8),
-              let separator = text.range(of: "\r\n\r\n") else { return }
-        // 以空行分隔 header 与 body，再取首行「方法 + 路径」作为最小 HTTP 解析。
-        let head = String(text.prefix(upTo: separator.lowerBound))
-        guard let requestLine = head.components(separatedBy: "\r\n").first else { return }
-        let parts = requestLine.components(separatedBy: " ")
-        guard parts.count >= 2 else { return }
-        let request = Request(method: parts[0], target: parts[1],
-                              body: String(text[separator.upperBound...]))
-        // 路由到对应端点并直接写出响应。
+        // 调试页关闭时写入已断开的 socket 不应向宿主进程发送 SIGPIPE。
+        #if canImport(Darwin)
+        var enabled: Int32 = 1
+        guard setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &enabled,
+                         socklen_t(MemoryLayout<Int32>.size)) == 0 else { return }
+        #endif
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        for option in [SO_RCVTIMEO, SO_SNDTIMEO] {
+            guard setsockopt(clientFD, SOL_SOCKET, option, &timeout,
+                             socklen_t(MemoryLayout<timeval>.size)) == 0 else { return }
+        }
+        guard let request = readRequest(clientFD: clientFD) else {
+            write(Response(status: "400 Bad Request", contentType: "text/plain",
+                           body: Data("Invalid or incomplete request".utf8)), to: clientFD)
+            return
+        }
         write(route(request), to: clientFD)
+    }
+
+    /// TCP 分包可能落在 UTF-8 字符中间。按字节收齐后才解码，禁止执行截断的表达式。
+    private func readRequest(clientFD: Int32) -> Request? {
+        let limit = 16384
+        let separator = Data("\r\n\r\n".utf8)
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        func receive() -> Bool {
+            while data.count < limit, ProcessInfo.processInfo.systemUptime < deadline {
+                let count = min(buffer.count, limit - data.count)
+                let received = recv(clientFD, &buffer, count, 0)
+                if received < 0, errno == EINTR { continue }
+                guard received > 0 else { return false }
+                data.append(contentsOf: buffer.prefix(received))
+                return true
+            }
+            return false
+        }
+        while data.range(of: separator) == nil {
+            guard receive() else { return nil }
+        }
+        guard let boundary = data.range(of: separator),
+              let head = String(data: data[..<boundary.lowerBound], encoding: .utf8) else { return nil }
+        let lines = head.components(separatedBy: "\r\n")
+        let parts = lines[0].split(separator: " ")
+        guard parts.count == 3, parts[0] == "GET" || parts[0] == "POST" else { return nil }
+        var length: Int?
+        var isForm = false
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { return nil }
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            switch line[..<colon].lowercased() {
+            case "transfer-encoding": return nil
+            case "content-length":
+                guard length == nil, let bytes = Int(value), bytes >= 0,
+                      bytes <= limit - boundary.upperBound else { return nil }
+                length = bytes
+            case "content-type":
+                isForm = value.lowercased().hasPrefix("application/x-www-form-urlencoded")
+            default: break
+            }
+        }
+        guard parts[0] != "POST" || length != nil else { return nil }
+        let end = boundary.upperBound + (length ?? 0)
+        while data.count < end {
+            guard receive() else { return nil }
+        }
+        guard let body = String(data: data[boundary.upperBound..<end], encoding: .utf8) else { return nil }
+        return Request(method: String(parts[0]), target: String(parts[1]), body: body, isForm: isForm)
     }
 
     private struct Response {
@@ -284,10 +349,17 @@ public final class SwiftEvalHTTPServer {
                 return EvaluationRequest(expression: text,
                                          maxDepth: (json["maxDepth"] as? NSNumber)?.intValue)
             }
-            if let range = body.range(of: "expr=") {
-                let raw = String(body[range.upperBound...]).split(separator: "&").first.map(String.init) ?? ""
-                return EvaluationRequest(expression: raw.removingPercentEncoding ?? raw,
-                                         maxDepth: nil)
+            // 仅解析表单字段，原始表达式字符串中的 expr= 必须保留。
+            if request.isForm || body.hasPrefix("expr=") {
+                let fields = body.split(separator: "&")
+                func field(_ key: String) -> String? {
+                    guard let pair = fields.first(where: { $0.hasPrefix(key + "=") }) else { return nil }
+                    return String(pair.dropFirst(key.count + 1))
+                        .replacingOccurrences(of: "+", with: " ").removingPercentEncoding
+                }
+                if let expression = field("expr") {
+                    return EvaluationRequest(expression: expression, maxDepth: field("maxDepth").flatMap { Int($0) })
+                }
             }
             return EvaluationRequest(expression: body, maxDepth: nil)
         }
@@ -349,6 +421,7 @@ public final class SwiftEvalHTTPServer {
             var offset = 0
             while offset < buffer.count {
                 let sent = send(clientFD, base.advanced(by: offset), buffer.count - offset, 0)
+                if sent < 0, errno == EINTR { continue }
                 guard sent > 0 else { break }
                 offset += sent
             }

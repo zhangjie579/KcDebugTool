@@ -155,6 +155,18 @@ public struct EvalTypeDescription {
             } catch {
                 return failure(target: target, message: "解析对象地址失败：\(error)")
             }
+        } else if includeSwift, let type = SwiftEvalBindings.shared.registeredType(target) {
+            if let cls = type as? AnyClass {
+                rootClass = cls
+            } else {
+                // struct、enum 和全局入口没有 ObjC 继承链，直接从注册表展示签名。
+                let members = SwiftEvalBindings.shared.descriptions(for: type)
+                let group = Group(title: "Generated", members: members)
+                let section = Section(className: target, groups: [group])
+                let text = members.map(\.signature).joined(separator: "\n")
+                return EvalTypeDescription(target: target, className: target, isAddress: false,
+                                           sections: [section], notes: [], displayText: text, error: nil)
+            }
         } else if let cls = ObjectiveCEvalBridge.findClass(named: target) {
             rootClass = cls
         } else if let cls = SwiftMachOInvoker.classType(named: target) {
@@ -184,7 +196,11 @@ public struct EvalTypeDescription {
             let cls: AnyClass = classes[index]
             let key = SwiftEvalRegistry.key(classNames[index])
             // 为当前类合并 ObjC + Swift 成员，分组排序后作为独立 Section。
-            let groups = groups(of: cls, swift: swiftMembers[key] ?? [], includeIvars: includeIvars)
+            var groups = groups(of: cls, swift: swiftMembers[key] ?? [], includeIvars: includeIvars)
+            if includeSwift {
+                let generated = SwiftEvalBindings.shared.descriptions(for: cls)
+                if !generated.isEmpty { groups.append(Group(title: "Generated", members: generated)) }
+            }
             if !groups.isEmpty {
                 sections.append(Section(className: classNames[index], groups: groups))
             }

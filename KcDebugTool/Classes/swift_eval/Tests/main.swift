@@ -12,6 +12,17 @@
 import Foundation
 import Darwin
 
+extension UserDefaults {
+    // 与业务扩展同样走 Foundation 单例和 Swift 计算属性，避免依赖用户本地数据。
+    var swiftEvalStandardProbe: Bool { self === UserDefaults.standard }
+}
+
+final class InitializerProbe {
+    let number: Int
+    init(number: Int) { self.number = number }
+    init(negative: Int) { number = -negative }
+}
+
 struct HeapObject {
     let address: UInt
     let className: String
@@ -209,6 +220,47 @@ func addressExpression(of object: AnyObject) -> String {
     let address = UInt(bitPattern: Unmanaged.passUnretained(object).toOpaque())
     return "0x" + String(address, radix: 16)
 }
+
+#if SWIFT_EVAL_GENERATOR_FIXTURE
+// 与 Generator/Examples/Probe.swift 和对应生成文件一起编入，检查注册表而非依赖符号回退。
+check(SwiftEvalBindings.shared.hasType("GeneratorProbe"), "自动发现生成的业务模块")
+check(evaluate("GeneratorProbe.shared.doubled").displayText == "6", "生成的单例与计算属性")
+check(evaluate("GeneratorProbe.shared.update(8)").isSuccess, "省略尾部默认参数")
+check(evaluate("GeneratorProbe.shared.subscriptAt(2)").displayText == "10", "下标读取")
+check(evaluate("GeneratorProbe.shared.note = nil").isSuccess, "可选属性清空")
+check(evaluate("GeneratorProbe.shared.convert(3)").rawValue as? String == "3", "同标签整数重载")
+check(evaluate(#"GeneratorProbe.shared.convert("text")"#).rawValue as? String == "text", "同标签字符串重载")
+check(evaluate("GeneratorPoint(x: 4).sum").displayText == "4", "合成逐成员构造器")
+check(evaluate("GeneratorProbe.Mode.active.rawValue").displayText == "1", "嵌套枚举与原始值")
+check(evaluate(#"GeneratorProbe.State.message(text: "hi")"#).isSuccess, "关联值枚举")
+check(evaluate(#"SwiftEvalGlobals.generatedGreeting(name: "A")"#).rawValue as? String == "Hello A", "全局函数")
+check(EvalTypeDescription.describe(target: "GeneratorPoint").displayText.contains("[generated]"),
+      "值类型成员清单标明生成来源")
+#endif
+
+// MARK: - 解析和调用边界
+
+check(evaluate("UserDefaults.standard.swiftEvalStandardProbe").displayText == "true",
+      "Foundation 单例可继续读取跨模块 Swift 扩展")
+check(evaluate("InitializerProbe(negative: 7).number").displayText == "-7",
+      "按标签选择分配初始化器")
+check(!evaluate("ObjcDebugTool(unexpected: 1)").isSuccess, "无参构造不能吞掉实参")
+check(evaluate("[:].count").displayText == "0", "支持空字典")
+check(evaluate(#"["key": 1, "key": 2]"#).error?.kind == .syntax, "重复键不能覆盖")
+check(evaluate(String(Int64.min)).displayText == String(Int64.min), "接受最小有符号整数")
+check(evaluate("1; // 换行\r\n2").displayText == "2", "CRLF 不吞后续表达式")
+check(evaluate("nil" + String(repeating: ".next", count: 100)).error?.kind == .syntax, "限制超长成员链")
+check((try? EvalValue.double(.infinity).asInt()) == nil, "非有限浮点转整数返回错误")
+check(EvalValue(any: UInt64.max).displayText == String(UInt64.max), "无符号整数展示不回绕")
+let preserved = EvalValue.array([.null, .int(1)]).objcObject as? NSArray
+check(preserved?.count == 2 && preserved?.firstObject is NSNull, "ObjC 数组保留空值位置")
+var skippedCalls = 0
+SwiftEval.register(method: "shouldSkip") { _ in
+    skippedCalls += 1
+    return 1
+}
+check(evaluate("nil.call(shouldSkip())").isSuccess && skippedCalls == 0, "nil 链短路实参求值")
+SwiftEval.unregister(method: "shouldSkip")
 
 // MARK: - 类方法 / 返回值
 

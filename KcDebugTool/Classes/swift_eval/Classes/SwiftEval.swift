@@ -81,7 +81,7 @@ public struct EvalResult {
 /// - `Module.Type` / `Type`：依次查完整 ObjC runtime 类名、短名、`moduleNames`、主模块前缀、
 ///   runtime 类表短名，以及 Swift metadata。短名在多个模块不唯一时拒绝猜测。
 /// - `Type()` / `Type(arg:)`：若无同名注册方法，NSObject 类无参构造优先走 `init`；纯 Swift
-///   类型从 Mach-O 符号找唯一初始化器。无参调用还会尝试编译器生成的默认参数 thunk；
+///   类从 Mach-O 符号按实参标签找唯一的分配初始化器。无参调用还会尝试编译器生成的默认参数 thunk；
 ///   找不到或不唯一即报错。
 /// - `Type.method(arg:)`：先以 ObjC 元类 selector 查类方法，再以 Swift Mach-O 符号查
 ///   `static`/`class` 方法。ObjC 使用 `NSInvocation` 和真实 type encoding；Swift 使用 demangle
@@ -112,6 +112,9 @@ public struct EvalResult {
 /// - `a.b().c; d`：分号按顺序运行多条表达式，最终结果为最后一条；任意步骤返回 Void 后继续
 ///   取成员会报错，接收者为 nil 则采用安全链语义，后续访问继续返回 nil。
 ///
+/// 生成的强类型绑定在手动入口之后、动态发现之前匹配，命中后不再尝试其他调用路径。
+/// 即使 Swift 符号被裁剪，已生成的 getter、setter、构造器和方法仍可直接调用。
+///
 /// ### ABI、安全与结果边界
 ///
 /// 原生 Swift 路径扫描当前进程已加载 Mach-O 的 Swift 函数符号，调用 `swift_demangle` 还原
@@ -128,6 +131,8 @@ public struct EvalResult {
 /// 仅建议 DEBUG 包接入；HTTP 入口不要暴露到公网。
 public enum SwiftEval {
 
+    private static let bindings = SwiftEvalBindings.shared
+
     /// 全局根变量注册表；表达式中的裸标识符会优先在这里解析。
     public static var registry: SwiftEvalRegistry { SwiftEvalRegistry.shared }
 
@@ -143,8 +148,8 @@ public enum SwiftEval {
         set { EvalValue.maxItems = newValue }
     }
 
-    /// 很多调试类方法会碰 UI / 单例状态，默认在当前线程执行；
-    /// 置 true 后 HTTP 请求会在主线程同步求值（调用方需避免主线程长时间阻塞）。
+    /// 很多调试类方法会碰 UI / 单例状态，默认在主线程执行；
+    /// 置 false 后 HTTP 请求会在后台线程求值（调用方需避免主线程长时间阻塞）。
     public static var dispatchOnMainThread: Bool = true
 
     /// 求值入口：`maxDepth` 仅影响本次结果展示，范围会被约束到 1...10。
@@ -258,7 +263,9 @@ public enum SwiftEval {
     /// 返回 `types`（类型→成员）、`roots`（根变量名）、`methods`（注册方法名）三段。
     public static func catalog() -> [String: Any] {
         // 汇总自动发现的类型、根变量与显式注册方法，供调试页做自动提示。
-        let types: [String: Any] = SwiftMachOInvoker.catalog()
+        let types = SwiftMachOInvoker.catalog().merging(bindings.catalog) {
+            Set($0 + $1).sorted()
+        }
         return ["types": types,
                 "roots": registry.registeredRoots(),
                 "methods": registry.registeredMethods()]
@@ -300,6 +307,18 @@ public enum SwiftEval {
         case void
     }
 
+    /// 只折叠无调用的名称路径，支持 Module.Outer.Inner，同时保留根变量优先级。
+    private static func bindingPath(_ node: EvalNode) -> String? {
+        switch node {
+        case .identifier(let name, _):
+            return registry.hasRoot(named: name) ? nil : name
+        case .member(let base, let name, false, _, _):
+            return bindingPath(base).map { $0 + "." + name }
+        default:
+            return nil
+        }
+    }
+
     /// 递归解释 AST。只有此处会把语法标识符解析为运行时类型、根变量或真实成员调用。
     private static func interpret(_ node: EvalNode) throws -> EvalBox {
         switch node {
@@ -324,26 +343,29 @@ public enum SwiftEval {
             try assign(receiver, property: name, value: raw, offset: offset)
             return .value(raw)
         case .member(let base, let name, let isCall, let arguments, let offset):
+            if let prefix = bindingPath(base), bindings.hasType(prefix + "." + name) {
+                let qualified = prefix + "." + name
+                if isCall { return try construct(qualified, arguments: arguments, offset: offset) }
+                return .type(qualified)
+            }
             // `Module.Type.member` 的内层节点是 `Module.Type`。只有它确实对应运行时类型时
             // 才折叠成带命名空间的类型，避免把普通对象属性误判为类型名。
-            if case .identifier(let namespace, _) = base {
+            if case .identifier(let namespace, _) = base, !registry.hasRoot(named: namespace) {
                 let qualifiedName = namespace + "." + name
                 // Foundation 的嵌套类型和 Swift 属性名不一定能从运行时符号中发现。
-                if !registry.hasRoot(named: namespace) {
-                    if qualifiedName == "NotificationCenter.default", !isCall {
-                        return .value(NotificationCenter.default)
-                    }
-                    if qualifiedName == "Notification.Name", isCall {
-                        let values = try evaluateArguments(arguments)
-                        guard values.labels == ["_"] || values.labels == ["rawValue"] else {
-                            throw EvalError(kind: .argument, message: "Notification.Name 需要一个字符串参数，可带 rawValue 标签")
-                        }
-                        return .value(Notification.Name(rawValue: try values.cast(at: 0, as: String.self)))
-                    }
+                if qualifiedName == "NotificationCenter.default", !isCall {
+                    return .value(NotificationCenter.default)
                 }
-                let isKnownType = SwiftMachOInvoker.hasType(named: qualifiedName) ||
-                    ObjectiveCEvalBridge.findClass(named: qualifiedName) != nil
-                if isKnownType {
+                if qualifiedName == "Notification.Name", isCall {
+                    let values = try evaluateArguments(arguments)
+                    guard values.labels == ["_"] || values.labels == ["rawValue"] else {
+                        throw EvalError(kind: .argument, message: "Notification.Name 需要一个字符串参数，可带 rawValue 标签")
+                    }
+                    return .value(Notification.Name(rawValue: try values.cast(at: 0, as: String.self)))
+                }
+                if !bindings.hasType(namespace),
+                   SwiftMachOInvoker.hasType(named: qualifiedName) || NSClassFromString(qualifiedName) != nil ||
+                   qualifiedName == "Foundation.UserDefaults" {
                     if isCall {
                         return try construct(qualifiedName, arguments: arguments, offset: offset)
                     }
@@ -356,9 +378,12 @@ public enum SwiftEval {
         }
     }
 
-    /// 实例属性赋值只走真实 setter；ObjC 通过 selector 的参数编码转换，Swift 通过符号与 ABI 校验。
+    /// 生成的类型和实例属性优先走强类型 setter。未注册的实例属性只走真实 setter；ObjC 通过 selector 的参数编码转换，Swift 通过符号与 ABI 校验。
     private static func assign(_ receiver: EvalBox, property name: String,
                                value: Any?, offset: Int) throws {
+        let item = EvalArguments.Item(label: nil, value: EvalValue(any: value))
+        if case .type(let typeName) = receiver,
+           try bindings.invoke(typeName, .typeSet, name, EvalArguments([item])) != nil { return }
         guard case .value(let rawReceiver) = receiver,
               let rawReceiver = unwrappedOptional(rawReceiver) else {
             throw EvalError(kind: .argument, message: "第 \(offset) 个字符：赋值接收者必须是非 nil 实例")
@@ -372,7 +397,7 @@ public enum SwiftEval {
         guard Mirror(reflecting: object).displayStyle == .class else {
             throw EvalError(kind: .unsupported, message: "第 \(offset) 个字符：仅支持引用类型实例的属性赋值")
         }
-        let item = EvalArguments.Item(label: nil, value: EvalValue(any: value))
+        if try bindings.invokeInstance(object, .set, name, EvalArguments([item])) != nil { return }
         if let nsObject = object as? NSObject,
            ObjectiveCEvalBridge.hasDeclaredProperty(object: nsObject, named: name) {
             let setterName = "set" + name.prefix(1).uppercased() + name.dropFirst()
@@ -401,7 +426,8 @@ public enum SwiftEval {
             return .value(try registry.root(named: name))
         }
         // 再尝试解析为可发现类型（Swift 元数据或 ObjC runtime 类名），作为类型接收者。
-        if SwiftMachOInvoker.hasType(named: name) || ObjectiveCEvalBridge.findClass(named: name) != nil {
+        if bindings.hasType(name) || SwiftMachOInvoker.hasType(named: name) ||
+            ObjectiveCEvalBridge.findClass(named: name) != nil {
             return .type(name)
         }
         // 注册方法必须带括号调用；不带括号写名字时给出可操作的提示，而不是笼统的 unknownType。
@@ -441,13 +467,16 @@ public enum SwiftEval {
                                 message: "第 \(offset) 个字符：注册方法 \(name) 调用失败：\(error)")
             }
         }
-        // 先走 ObjC 构造（alloc/init），这是最安全的路径。
-        if let cls = ObjectiveCEvalBridge.findClass(named: name),
+        let evaluated = try evaluateArguments(arguments)
+        if let result = try bindings.invoke(name, .initializer, "init", evaluated) {
+            return apply(result)
+        }
+        // ObjC 入口只支持无参 init，不能静默丢弃调用方传入的参数。
+        if arguments.isEmpty, let cls = ObjectiveCEvalBridge.findClass(named: name),
            let instance = try ObjectiveCEvalBridge.instantiate(cls: cls) {
             return .value(instance)
         }
-        // 纯 Swift 类型：先统一装箱实参，再按 Mach-O 找到的初始化器动态调用。
-        let evaluated = try evaluateArguments(arguments)
+        // 未注册的纯 Swift 类型回退到 Mach-O。
         if SwiftMachOInvoker.hasType(named: name) {
             return .value(try SwiftMachOInvoker.instantiate(typeName: name, arguments: evaluated.items))
         }
@@ -460,24 +489,24 @@ public enum SwiftEval {
     /// 这种「写成类名调用、实际是实例方法」的表达式也能跑通。
     private static func invokeMember(_ box: EvalBox, name: String, isCall: Bool,
                                      arguments: [EvalCallArgument], offset: Int) throws -> EvalBox {
-        var arguments = arguments
-        // 仅在通知名参数中按同名 rawValue 展开简写，异名通知需显式传 Notification.Name。
-        if case .value(let receiver) = box, receiver is NotificationCenter,
-           isCall, name == "post", arguments.map({ $0.label }) == ["name", "object"],
-           case .implicitMember(let member, let offset) = arguments[0].value {
-            let value = EvalValue.object(Notification.Name(rawValue: member))
-            arguments[0] = EvalCallArgument(label: "name", value: .literal(value, offset), offset: arguments[0].offset)
-        }
-        let evaluated = try evaluateArguments(arguments)
         switch box {
         case .type(let typeName):
-            // 类型接收者走类方法/类型属性分派。
             return try invokeOnType(typeName, name: name, isCall: isCall,
-                                    arguments: evaluated, offset: offset)
+                                    arguments: evaluateArguments(arguments), offset: offset)
         case .value(let value):
-            // 值接收者走实例属性/实例方法分派。
-            return try invokeOnValue(value, name: name, isCall: isCall,
-                                     arguments: evaluated, offset: offset)
+            // 先短路 nil 链，再展开通知名并求值一次，避免重复执行实参副作用。
+            guard let receiver = unwrappedOptional(value) else { return .value(nil) }
+            var arguments = arguments
+            // 仅在 post 的 name 参数中按同名 rawValue 展开简写，异名通知需显式传 Notification.Name。
+            if receiver is NotificationCenter, isCall, name == "post",
+               arguments.map({ $0.label }) == ["name", "object"],
+               case .implicitMember(let member, let position) = arguments[0].value {
+                let notification = EvalValue.object(Notification.Name(rawValue: member))
+                arguments[0] = EvalCallArgument(label: "name", value: .literal(notification, position),
+                                                offset: arguments[0].offset)
+            }
+            return try invokeOnValue(receiver, name: name, isCall: isCall,
+                                     arguments: evaluateArguments(arguments), offset: offset)
         case .void:
             throw EvalError(kind: .unknownMember, message: "第 \(offset) 个字符：上一步没有返回值，不能继续调用 .\(name)")
         }
@@ -499,14 +528,21 @@ public enum SwiftEval {
         return EvalArguments(items)
     }
 
-    /// 在类型接收者上分派类方法/静态方法或类型属性：ObjC runtime 优先，随后才尝试 Swift Mach-O 符号。
+    /// 未注册的类方法、静态方法或类型属性优先查 ObjC runtime，随后才尝试 Swift Mach-O 符号。
     private static func invokeOnType(_ typeName: String, name: String, isCall: Bool,
                                      arguments: EvalArguments, offset: Int) throws -> EvalBox {
-        if let cls = ObjectiveCEvalBridge.findClass(named: typeName),
-           let result = try ObjectiveCEvalBridge.callClassMethod(
-            cls: cls, name: name, labels: arguments.labels, arguments: arguments.items) {
-            // ObjC 类方法优先走 NSInvocation 分派。
+        if let result = try bindings.invoke(typeName, isCall ? .typeMethod : .typeGet, name, arguments) {
             return apply(result)
+        }
+        if let cls = ObjectiveCEvalBridge.findClass(named: typeName) {
+            // standard 是 standardUserDefaults 导入 Swift 后的属性名，后续成员仍按实例分派。
+            if !isCall, cls == UserDefaults.self, name == "standard" {
+                return .value(UserDefaults.standard)
+            }
+            if let result = try ObjectiveCEvalBridge.callClassMethod(
+                cls: cls, name: name, labels: arguments.labels, arguments: arguments.items) {
+                return apply(result)
+            }
         }
         if isCall {
             // 调用形态：尝试 Swift Mach-O 静态/类方法分派。
@@ -525,13 +561,9 @@ public enum SwiftEval {
     }
 
     /// 在值接收者上分派通用属性、Mirror 字段、Swift getter、ObjC selector 和 Swift 实例方法。
-    /// 对 nil 采用安全链语义；对对象地址先经 isa 验证后再形成临时非持有引用。
-    private static func invokeOnValue(_ value: Any?, name: String, isCall: Bool,
+    /// 对对象地址先经 isa 验证后再形成临时非持有引用。
+    private static func invokeOnValue(_ value: Any, name: String, isCall: Bool,
                                       arguments: EvalArguments, offset: Int) throws -> EvalBox {
-        guard let value = unwrappedOptional(value) else {
-            // 可选链语义：对 nil 取成员不报错，继续得到 nil，便于把结果 JSON 化
-            return .value(nil)
-        }
         let resolvedValue: Any
         let typeName: String
         if let address = value as? EvalObjectAddress {
@@ -542,6 +574,9 @@ public enum SwiftEval {
         } else {
             resolvedValue = value
             typeName = EvalValue.shortTypeName(of: value)
+        }
+        if let result = try bindings.invokeInstance(resolvedValue, isCall ? .method : .get, name, arguments) {
+            return apply(result)
         }
         // Swift 的 post(name:object:) 与 ObjC 的 postNotificationName:object: 无法按标签直接匹配。
         if isCall, name == "post", arguments.labels == ["name", "object"],
@@ -566,10 +601,9 @@ public enum SwiftEval {
         // 计算属性（及存储属性的 getter）不会出现在 Mirror 反射结果里，这里改用 Mach-O 中的
         // getter 符号直接调用，使 `instance.prop`（无括号）也能取到值。`try?` 遇到同名方法 /
         // 属性歧义时静默放过，继续走后续分支。
-        if !isCall {
-            let candidateTypeNames = isClassInstance
-                ? ObjectiveCEvalBridge.runtimeTypeNames(of: resolvedValue as AnyObject)
-                : [typeName]
+        // 动态调用桩按类实例传递 self，值类型不能用临时桥接对象的地址代替。
+        if !isCall, isClassInstance {
+            let candidateTypeNames = ObjectiveCEvalBridge.runtimeTypeNames(of: resolvedValue as AnyObject)
             for candidateTypeName in candidateTypeNames {
                 if let result = SwiftMachOInvoker.readComputedInstanceProperty(
                     object: resolvedValue, typeName: candidateTypeName, name: name) {
@@ -587,7 +621,8 @@ public enum SwiftEval {
         if !isCall, let nsObject = resolvedValue as? NSObject,
            ObjectiveCEvalBridge.hasDeclaredProperty(object: nsObject, named: name),
            nsObject.responds(to: NSSelectorFromString(name)) {
-            return .value(ObjectiveCEvalBridge.property(object: nsObject, name: name))
+            let property = try SEMachOSymbolResolver.readObject(nsObject, key: name)
+            return .value(property is NSNull ? nil : property)
         }
         if isCall, isClassInstance {
             let object = resolvedValue as AnyObject
@@ -596,10 +631,8 @@ public enum SwiftEval {
                 return apply(result)
             }
         }
-        if isCall {
-            let candidateTypeNames = isClassInstance
-                ? ObjectiveCEvalBridge.runtimeTypeNames(of: resolvedValue as AnyObject)
-                : [typeName]
+        if isCall, isClassInstance {
+            let candidateTypeNames = ObjectiveCEvalBridge.runtimeTypeNames(of: resolvedValue as AnyObject)
             for candidateTypeName in candidateTypeNames {
                 if let result = try SwiftMachOInvoker.callInstanceMethod(
                     object: resolvedValue, typeName: candidateTypeName, name: name,
@@ -635,7 +668,7 @@ public enum SwiftEval {
         switch name {
         case "typeName": return typeName
         case "members":
-            return SwiftMachOInvoker.memberNames(typeName: typeName)
+            return Set(bindings.members(typeName) + SwiftMachOInvoker.memberNames(typeName: typeName)).sorted()
         default: return nil
         }
     }
@@ -644,7 +677,8 @@ public enum SwiftEval {
     private static func commonProperty(of value: Any, name: String) -> Any? {
         switch name {
         case "typeName": return EvalValue.shortTypeName(of: value)
-        case "description", "debugDescription": return String(describing: value)
+        case "description": return String(describing: value)
+        case "debugDescription": return String(reflecting: value)
         case "json": return EvalValue(any: value).displayText
         case "fields": return EvalValue(any: value).jsonObject
         case "count", "isEmpty":
@@ -668,7 +702,7 @@ public enum SwiftEval {
 
     /// 构造带候选成员列表的统一“成员不存在”错误；符号被裁剪时会明确提示该限制。
     private static func memberNotFound(typeName: String, name: String, offset: Int) -> EvalError {
-        let known = SwiftMachOInvoker.memberNames(typeName: typeName)
+        let known = Set(bindings.members(typeName) + SwiftMachOInvoker.memberNames(typeName: typeName)).sorted()
         let hint = known.isEmpty
             ? "类型 metadata 可能仍可见，但 Swift method descriptor 不保存成员名和完整签名；" +
                 "未在 ObjC runtime 或当前进程 Mach-O 符号表中找到该成员。" +
@@ -714,8 +748,8 @@ public enum SwiftEval {
             hasReturnValue = true
             typeName = value.typeName
             rawValue = raw
-            displayText = value.displayText(maxDepth: maxDepth, maxItems: EvalValue.maxItems)
             jsonObject = value.jsonObject(maxDepth: maxDepth, maxItems: EvalValue.maxItems)
+            displayText = value.displayText(tree: jsonObject)
         }
         if let error = error {
             return EvalResult(expression: expression, isSuccess: false, hasReturnValue: false,

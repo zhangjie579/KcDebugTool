@@ -6,13 +6,16 @@ NS_ASSUME_NONNULL_BEGIN
 /// 该接口只给 SwiftEval 内部使用；所有地址在调用前都来自当前进程的已加载镜像。
 @interface SEMachOSymbolResolver : NSObject
 
+/// 只枚举生成的注册类名称，不给尚未初始化的类发送消息。
++ (NSArray<NSString *> *)bindingProviderNames NS_SWIFT_NAME(bindingProviderNames());
+
 /// 直接扫描 Mach-O `__swift5_types` nominal type descriptor，按完整名或唯一短名返回
 /// 类型元数据访问器。每项包含 name、qualifiedName、accessor、descriptor、isGeneric、image。
 /// 不读取 LC_SYMTAB，Release strip 后仍可用；同名短类型跨模块不唯一时返回 nil。
 + (NSDictionary<NSString *, id> * _Nullable)swiftTypeMetadataRecordNamed:(NSString *)typeName
     NS_SWIFT_NAME(swiftTypeMetadataRecord(named:));
 
-/// 返回原始符号名中包含 typeName 的 Swift 符号。每项包含 address、mangled、demangled、image。
+/// 返回解码后的符号名中包含 typeName 的 Swift 符号。每项包含 address、mangled、demangled、image。
 + (NSArray<NSDictionary<NSString *, id> *> *)symbolsContainingType:(NSString *)typeName;
 
 /// 返回 demangled 名命中任一类型短名的 Swift 符号。缓存的整张符号表只扫描一遍，
@@ -59,6 +62,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// UIKit / QuartzCore 对象的反射和 getter 必须在主线程执行。
 + (BOOL)requiresMainThreadForObject:(id)object
     NS_SWIFT_NAME(requiresMainThread(object:));
+
+/// ObjC 异常必须在进入 Swift 栈之前转换为 NSError，nil 结果用 NSNull 占位。
++ (id _Nullable)instantiateClass:(Class)cls error:(NSError **)error NS_SWIFT_NAME(instantiateClass(_:));
++ (id _Nullable)readObject:(NSObject *)object key:(NSString *)key error:(NSError **)error
+    NS_SWIFT_NAME(readObject(_:key:));
 
 /// 使用 NSInvocation 调用 ObjC 方法；返回字典中的 value 已按返回类型装箱，
 /// isVoid 用于区分 void 与返回 nil。arguments 只接受对象或 NSNumber 标量。

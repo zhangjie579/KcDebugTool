@@ -1,4 +1,5 @@
 import Foundation
+import MachO
 
 /// 原生 Swift 方法的 Mach-O 符号信息。动态调用只接受普通函数体符号，跳过 thunk、
 /// 属性访问器和协议见证表入口，避免同名符号被当成可直接调用的方法。
@@ -59,6 +60,7 @@ enum SwiftMachOInvoker {
 
     /// 保护符号与方法缓存；递归锁允许 metadata 解析过程中再次查询符号而不死锁。
     private static let lock = NSRecursiveLock()
+    private static var cachedImageCount: UInt32 = 0
     private static var symbolCache: [String: [[String: Any]]] = [:]
     private static var methodCache: [String: [SwiftMachOMethod]] = [:]
     private static var discoveredTypes = Set<String>()
@@ -218,7 +220,9 @@ enum SwiftMachOInvoker {
         guard let property = unique(candidates) else { return nil }
         // 用对象地址作上下文调用零参数 getter；失败时静默放过，交由后续分支继续处理。
         let context = objectAddress(object)
-        return try? invoke(property, context: context, arguments: [])
+        return withExtendedLifetime(object) {
+            try? invoke(property, context: context, arguments: [])
+        }
     }
 
     /// 只调用符号表明确标识的属性 setter；Mirror 字段本身不提供安全写入入口。
@@ -272,8 +276,9 @@ enum SwiftMachOInvoker {
 
     /// 找到唯一匹配初始化器并以类型 metadata 为上下文调用；无参时额外尝试编译器生成的默认参数函数。
     static func instantiate(typeName: String, arguments: [EvalArguments.Item]) throws -> Any {
+        let labels = arguments.map { $0.label ?? "_" }
         let initializers = methods(typeName: typeName).filter {
-            $0.kind == .initializer && $0.parameterTypes.count == arguments.count
+            $0.kind == .initializer && $0.labels == labels
         }
         guard let initializer = unique(initializers) else {
             // 无参且找不到显式 init 时，尝试调用编译器生成的默认参数 thunk 来构造实例。
@@ -294,39 +299,44 @@ enum SwiftMachOInvoker {
     /// 尝试调用 Swift 编译器为默认参数生成的 thunk，补全每个参数后再调用原初始化器；找不到任何 thunk 即放弃。
     private static func initializerWithDefaults(typeName: String) throws -> Any? {
         let initializers = methods(typeName: typeName).filter { $0.kind == .initializer && !$0.parameterTypes.isEmpty }
-        for initializer in initializers {
-            let rawSymbols = symbols(containing: SwiftEvalRegistry.key(typeName))
-            var generatedArguments: [EvalArguments.Item] = []
-            var allFound = true
-            for index in initializer.parameterTypes.indices {
-                let marker = "default argument \(index) of \(initializer.qualifiedTypeName).init("
-                guard let symbol = rawSymbols.first(where: {
-                    ($0["demangled"] as? String)?.contains(marker) == true
-                }), let address = (symbol["address"] as? NSNumber)?.uintValue else {
-                    allFound = false
-                    break
-                }
-                let pseudo = SwiftMachOMethod(
-                    address: address,
-                    mangled: symbol["mangled"] as? String ?? "",
-                    demangled: symbol["demangled"] as? String ?? "",
-                    qualifiedTypeName: initializer.qualifiedTypeName,
-                    memberName: "defaultArgument\(index)",
-                    labels: [], parameterTypes: [],
-                    returnType: initializer.parameterTypes[index],
-                    kind: .staticMethod)
-                let raw = try invokeRaw(pseudo, context: 0, arguments: [])
-                let value = try box(result: raw, typeName: initializer.parameterTypes[index])
-                generatedArguments.append(EvalArguments.Item(label: initializer.labels[index],
-                                                               value: EvalValue(any: value)))
-            }
-            if allFound {
-                let context = try metadataAddress(for: initializer.qualifiedTypeName)
-                let raw = try invokeRaw(initializer, context: context, arguments: generatedArguments)
-                return try box(result: raw, typeName: initializer.returnType)
+        // 默认参数生成器必须属于同一签名，且选定唯一构造器后才能执行有副作用的默认值。
+        let rawSymbols = symbols(containing: SwiftEvalRegistry.key(typeName))
+        let available = initializers.filter { initializer in
+            let signature = initializer.demangled.replacingOccurrences(of: ".__allocating_init(", with: ".init(")
+            return initializer.parameterTypes.indices.allSatisfy { index in
+                rawSymbols.contains { ($0["demangled"] as? String) == "default argument \(index) of \(signature)" }
             }
         }
-        return nil
+        guard !available.isEmpty else { return nil }
+        guard let initializer = unique(available) else {
+            throw ambiguous(typeName: typeName, member: "init", candidates: available)
+        }
+        let signature = initializer.demangled.replacingOccurrences(of: ".__allocating_init(", with: ".init(")
+        var generatedArguments: [EvalArguments.Item] = []
+        for index in initializer.parameterTypes.indices {
+            let marker = "default argument \(index) of \(signature)"
+            guard let symbol = rawSymbols.first(where: {
+                ($0["demangled"] as? String) == marker
+            }), let address = (symbol["address"] as? NSNumber)?.uintValue else {
+                return nil
+            }
+            let pseudo = SwiftMachOMethod(
+                address: address,
+                mangled: symbol["mangled"] as? String ?? "",
+                demangled: symbol["demangled"] as? String ?? "",
+                qualifiedTypeName: initializer.qualifiedTypeName,
+                memberName: "defaultArgument\(index)",
+                labels: [], parameterTypes: [],
+                returnType: initializer.parameterTypes[index],
+                kind: .staticMethod)
+            let raw = try invokeRaw(pseudo, context: 0, arguments: [])
+            let value = try box(result: raw, typeName: initializer.parameterTypes[index])
+            generatedArguments.append(EvalArguments.Item(label: initializer.labels[index],
+                                                           value: EvalValue(any: value)))
+        }
+        let context = try metadataAddress(for: initializer.qualifiedTypeName)
+        let raw = try invokeRaw(initializer, context: context, arguments: generatedArguments)
+        return try box(result: raw, typeName: initializer.returnType)
     }
 
     private struct RawCallResult {
@@ -397,10 +407,10 @@ enum SwiftMachOInvoker {
             guard let value = raw as? Bool else { throw mismatch(raw, expected: expectedType) }
             general.append(value ? 1 : 0)
         case "Int", "Int8", "Int16", "Int32", "Int64":
-            guard let value = integer(raw) else { throw mismatch(raw, expected: expectedType) }
+            guard let value = integer(raw), fits(value, type: type) else { throw mismatch(raw, expected: expectedType) }
             general.append(UInt64(bitPattern: Int64(value)))
         case "UInt", "UInt8", "UInt16", "UInt32", "UInt64":
-            guard let value = unsignedInteger(raw) else { throw mismatch(raw, expected: expectedType) }
+            guard let value = unsignedInteger(raw), fits(value, type: type) else { throw mismatch(raw, expected: expectedType) }
             general.append(UInt64(value))
         case "Float":
             guard let value = floatingNumber(raw) else { throw mismatch(raw, expected: expectedType) }
@@ -431,24 +441,30 @@ enum SwiftMachOInvoker {
             try appendSingleWord(&value, typeName: expectedType, general: &general)
             keepAlive.append(value)
         default:
-            guard let value = raw else {
-                general.append(0)
-                return
-            }
-            let objectType = type.hasSuffix("?") ? String(type.dropLast()) : expectedType
-            guard metadataType(named: objectType) is AnyClass else {
-                throw EvalError(kind: .unsupported,
-                                message: "参数类型 \(expectedType) 不是已支持的基本类型或对象类型")
-            }
-            let object: AnyObject
-            if let address = value as? EvalObjectAddress {
-                object = try ObjectiveCEvalBridge.object(at: address.rawValue).value
-            } else {
-                object = value as AnyObject
-            }
+            guard let value = raw else { throw mismatch(raw, expected: expectedType) }
+            let object = try checkedObject(value, typeName: expectedType)
             general.append(UInt64(UInt(bitPattern: Unmanaged.passUnretained(object).toOpaque())))
             keepAlive.append(object)
         }
+    }
+
+    /// 裸地址和普通参数均需验证实际继承关系，防止错误对象进入强类型 Swift 方法。
+    private static func checkedObject(_ value: Any, typeName: String) throws -> AnyObject {
+        guard let expected = metadataType(named: typeName) as? AnyClass else {
+            throw EvalError(kind: .unsupported, message: "不支持的对象参数类型：\(typeName)")
+        }
+        let object: AnyObject
+        if let address = value as? EvalObjectAddress {
+            object = try ObjectiveCEvalBridge.object(at: address.rawValue).value
+        } else {
+            object = value as AnyObject
+        }
+        var current = object_getClass(object)
+        while let cls = current {
+            if cls == expected { return object }
+            current = class_getSuperclass(cls)
+        }
+        throw mismatch(value, expected: typeName)
     }
 
     /// Optional<Int/UInt> 会按 payload + discriminator 展开到两个普通寄存器；
@@ -476,12 +492,7 @@ enum SwiftMachOInvoker {
                 general.append(0)
                 return
             }
-            let object: AnyObject
-            if let address = raw as? EvalObjectAddress {
-                object = try ObjectiveCEvalBridge.object(at: address.rawValue).value
-            } else {
-                object = raw as AnyObject
-            }
+            let object = try checkedObject(raw, typeName: wrappedType)
             general.append(UInt64(UInt(bitPattern: Unmanaged.passUnretained(object).toOpaque())))
             keepAlive.append(object)
         }
@@ -519,6 +530,13 @@ enum SwiftMachOInvoker {
             throw EvalError(kind: .unsupported,
                             message: "无法从 Swift runtime 解析返回类型元数据：\(typeName)")
         }
+        // 类引用是单字 +1 返回值，直接接管所有权，不能把 ObjC Class 当成值类型元数据。
+        if metadata is AnyClass {
+            guard let word = result.general.first, let pointer = UnsafeRawPointer(bitPattern: word) else {
+                throw invalidReturn(typeName)
+            }
+            return Unmanaged<AnyObject>.fromOpaque(pointer).takeRetainedValue()
+        }
         var words = result.general
         while words.count < 3 { words.append(0) }
         let container = SwiftExistentialContainer(
@@ -537,6 +555,7 @@ enum SwiftMachOInvoker {
             throw EvalError(kind: .unsupported,
                             message: "无法从 Swift runtime 解析返回类型元数据：\(typeName)")
         }
+        if metadata is AnyClass { return }
         let metadataAddress = unsafeBitCast(metadata, to: UnsafeRawPointer.self)
         let witnessTable = metadataAddress.load(fromByteOffset: -MemoryLayout<UInt>.size,
                                                 as: UnsafeRawPointer.self)
@@ -547,7 +566,7 @@ enum SwiftMachOInvoker {
             throw EvalError(kind: .unsupported,
                             message: "返回类型 \(typeName) 需要间接返回缓冲区，当前动态调用不支持")
         }
-        let knownRegisterValue = metadata is AnyClass || [
+        let knownRegisterValue = [
             "Bool", "Int", "Int8", "Int16", "Int32", "Int64",
             "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "String"
         ].contains(type) || type.hasPrefix("[") || type.hasPrefix("Array<") ||
@@ -593,6 +612,13 @@ enum SwiftMachOInvoker {
         let shortName = SwiftEvalRegistry.key(typeName)
         lock.lock()
         defer { lock.unlock() }
+        // 动态加载调试镜像后，Swift 层缓存也必须与 ObjC 符号快照同步失效。
+        let imageCount = _dyld_image_count()
+        if cachedImageCount != imageCount {
+            methodCache.removeAll()
+            symbolCache.removeAll()
+            cachedImageCount = imageCount
+        }
         if let cached = methodCache[key] { return cached }
         // 首次解析：按短类型名取符号并过滤成可调用方法，缓存后登记到已发现类型集合。
         let parsed = symbols(containing: shortName).compactMap { parseMember($0, requestedType: key) }
@@ -617,6 +643,8 @@ enum SwiftMachOInvoker {
         guard let address = (raw["address"] as? NSNumber)?.uintValue,
               let mangled = raw["mangled"] as? String,
               let demangled = raw["demangled"] as? String,
+              !demangled.hasPrefix("@objc "), !demangled.hasPrefix("default argument "),
+              !demangled.contains("with unmangled suffix"), !demangled.contains("variable initialization expression"),
               !demangled.contains("thunk for"), !demangled.contains("function signature specialization"),
               !demangled.contains("dispatch thunk"), !demangled.contains("method descriptor"),
               !demangled.contains("protocol witness"), !demangled.contains("partial apply"),
@@ -633,7 +661,11 @@ enum SwiftMachOInvoker {
             prefix = ""
             kindPrefix = .instanceMethod
         }
-        let body = String(demangled.dropFirst(prefix.count))
+        var body = String(demangled.dropFirst(prefix.count))
+        // 跨模块扩展的前缀不是类型名的一部分，否则完整类名匹配和 metadata 查找都会失败。
+        if body.hasPrefix("(extension in "), let end = body.range(of: "):") {
+            body = String(body[end.upperBound...])
+        }
         // 先识别属性 getter / setter，避免将访问器误当普通方法。
         if let property = parsePropertyBody(body, address: address, mangled: mangled,
                                             demangled: demangled, requestedType: requestedType,
@@ -660,9 +692,11 @@ enum SwiftMachOInvoker {
         let labelsAndTypes = parameters.map(parseParameter)
         let returnStart = body.index(close, offsetBy: 5)
         let returnType = String(body[returnStart...])
-        let kind: SwiftMachOMethod.Kind = member == "init" ? .initializer : kindPrefix
+        // 类的 init 入口需要已分配的 self。只有 allocating 入口能接收 metatype。
+        guard member != "init" else { return nil }
+        let kind: SwiftMachOMethod.Kind = member == "__allocating_init" ? .initializer : kindPrefix
         return SwiftMachOMethod(address: address, mangled: mangled, demangled: demangled,
-                                qualifiedTypeName: qualifiedType, memberName: member,
+                                qualifiedTypeName: qualifiedType, memberName: kind == .initializer ? "init" : member,
                                 labels: labelsAndTypes.map(\.0),
                                 parameterTypes: labelsAndTypes.map(\.1),
                                 returnType: returnType, kind: kind)
@@ -788,6 +822,8 @@ enum SwiftMachOInvoker {
     /// nominal type descriptor 属于 Swift ABI 元数据，Release strip 不会像 LC_SYMTAB 一样被整体裁掉。
     private static func metadataType(named displayName: String) -> Any.Type? {
         let text = displayName.trimmingCharacters(in: .whitespaces)
+        // ObjC 导入类型没有 Swift nominal descriptor，demangle 使用 __C 前缀。
+        if text.hasPrefix("__C.") { return NSClassFromString(String(text.dropFirst(4))) }
         if let record = SEMachOSymbolResolver.swiftTypeMetadataRecord(named: text),
            record["isGeneric"] as? Bool == false,
            let accessor = (record["accessor"] as? NSNumber)?.uintValue,
@@ -907,13 +943,26 @@ enum SwiftMachOInvoker {
         return uniqueAddresses.count == 1 ? first : nil
     }
 
+    /// 窄整数写入寄存器后高位会被截断，调用前按目标位宽检查。
+    private static func fits<T: BinaryInteger>(_ value: T, type: String) -> Bool {
+        switch type {
+        case "Int8": return Int8(exactly: value) != nil
+        case "Int16": return Int16(exactly: value) != nil
+        case "Int32": return Int32(exactly: value) != nil
+        case "UInt8": return UInt8(exactly: value) != nil
+        case "UInt16": return UInt16(exactly: value) != nil
+        case "UInt32": return UInt32(exactly: value) != nil
+        default: return true
+        }
+    }
+
     /// 将受支持有符号整数、NSNumber 或对象地址收窄为 Int；溢出返回 nil 交给参数错误路径。
     private static func integer(_ value: Any?) -> Int? {
         if let value = value as? EvalObjectAddress { return Int(exactly: value.rawValue) }
         if let value = value as? Int { return value }
         if let value = value as? Int64 { return Int(exactly: value) }
         if let value = value as? UInt64 { return Int(exactly: value) }
-        if let value = value as? NSNumber { return value.intValue }
+        if let value = value as? NSNumber { return Int(exactly: value) }
         return nil
     }
 
@@ -924,7 +973,7 @@ enum SwiftMachOInvoker {
         if let value = value as? Int, value >= 0 { return UInt(value) }
         if let value = value as? Int64, value >= 0 { return UInt(value) }
         if let value = value as? UInt64 { return UInt(exactly: value) }
-        if let value = value as? NSNumber, value.int64Value >= 0 { return UInt(value.uint64Value) }
+        if let value = value as? NSNumber { return UInt(exactly: value) }
         return nil
     }
 

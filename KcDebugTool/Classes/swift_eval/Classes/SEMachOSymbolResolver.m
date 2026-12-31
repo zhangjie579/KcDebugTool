@@ -141,7 +141,7 @@ static size_t SEFieldTypeLength(const uint8_t *bytes, size_t limit) {
 /// 跳过 ObjC encoding 的 const/in/out/bycopy 等前缀修饰符，返回真正决定内存布局的首字符。
 /// `NSInvocation` 的返回和 ivar 编码都可能携带这些修饰符；不先跳过会把可装箱标量误判为未知类型。
 static const char *SESkipTypeQualifiers(const char *type) {
-    while (type != NULL && strchr("rnNoORV", type[0]) != NULL) { type++; }
+    while (type != NULL && *type != 0 && strchr("rnNoORV", type[0]) != NULL) { type++; }
     return type;
 }
 
@@ -274,6 +274,23 @@ extern void SEInvokeSwiftArm64(void *function,
 #endif
 
 @implementation SEMachOSymbolResolver
+
++ (NSArray<NSString *> *)bindingProviderNames {
+    // 同一进程可链接多个业务模块，各自注册 internal 成员，无需相互 import。
+    const char prefix[] = "SESwiftEvalGenerated_";
+    unsigned int count = 0;
+    Class __unsafe_unretained *classes = objc_copyClassList(&count);
+    if (classes == NULL) { return @[]; }
+    NSMutableArray<NSString *> *names = NSMutableArray.array;
+    for (unsigned int index = 0; index < count; index++) {
+        const char *name = class_getName(classes[index]);
+        if (name != NULL && strncmp(name, prefix, sizeof(prefix) - 1) == 0) {
+            [names addObject:[NSString stringWithUTF8String:name]];
+        }
+    }
+    free(classes);
+    return [names sortedArrayUsingSelector:@selector(compare:)];
+}
 
 /// 从 `__swift5_types` 的相对指针表还原 nominal type descriptor。
 /// descriptor 自带类型名、父上下文和 metadata accessor，因此这条链路不依赖 LC_SYMTAB。
@@ -938,6 +955,31 @@ extern void SEInvokeSwiftArm64(void *function,
         strstr(imageName, "/QuartzCore.framework/") != NULL;
 }
 
+static void SEReportException(NSException *exception, NSError **error) {
+    if (error == NULL) { return; }
+    *error = [NSError errorWithDomain:@"SwiftEval.ObjC" code:14
+                             userInfo:@{NSLocalizedDescriptionKey: exception.reason ?: exception.name}];
+}
+
++ (id)instantiateClass:(Class)cls error:(NSError **)error {
+    @try {
+        // 由 ARC 管理 alloc/init 返回值，避免把 +1 的 IMP 当作普通函数调用。
+        return [[cls alloc] init] ?: NSNull.null;
+    } @catch (NSException *exception) {
+        SEReportException(exception, error);
+        return nil;
+    }
+}
+
++ (id)readObject:(NSObject *)object key:(NSString *)key error:(NSError **)error {
+    @try {
+        return [object valueForKey:key] ?: NSNull.null;
+    } @catch (NSException *exception) {
+        SEReportException(exception, error);
+        return nil;
+    }
+}
+
 /// 使用 selector 定位 ObjC 方法并以 NSInvocation 写入对象/NSNumber 参数。返回 `isVoid` 与装箱 value，
 /// 令 Swift 层可区分 void、nil 和标量；不支持的结构体/指针参数会在编码校验阶段返回 NSError。
 + (NSDictionary<NSString *,id> * _Nullable)
@@ -945,13 +987,33 @@ extern void SEInvokeSwiftArm64(void *function,
               selectorName:(NSString *)selectorName
                  arguments:(NSArray *)arguments
                      error:(NSError **)error {
-    SEL selector = NSSelectorFromString(selectorName);
+    @try {
+        return [self performInvocationOn:target selector:NSSelectorFromString(selectorName)
+                               arguments:arguments error:error];
+    } @catch (NSException *exception) {
+        SEReportException(exception, error);
+        return nil;
+    }
+}
+
++ (NSDictionary *)performInvocationOn:(id)target selector:(SEL)selector
+                            arguments:(NSArray *)arguments error:(NSError **)error {
     // 用 selector 取方法签名；参数数需与实参数+2（self/_cmd）匹配。
     NSMethodSignature *signature = [target methodSignatureForSelector:selector];
     if (signature == nil || signature.numberOfArguments != arguments.count + 2) {
         if (error != NULL) {
             *error = [NSError errorWithDomain:@"SwiftEval.ObjC" code:10
                                      userInfo:@{NSLocalizedDescriptionKey: @"ObjC 方法签名不存在或参数数量不匹配"}];
+        }
+        return nil;
+    }
+    // 返回布局必须在执行前检查，防止方法已产生副作用却向调用者报告不支持。
+    const char *returnType = SESkipTypeQualifiers(signature.methodReturnType);
+    if (!returnType || !*returnType || !strchr("v@#BcCsSiIlLqQfd", *returnType) ||
+        strncmp(returnType, "@?", 2) == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"SwiftEval.ObjC" code:13
+                                     userInfo:@{NSLocalizedDescriptionKey: @"不支持该 ObjC 返回类型"}];
         }
         return nil;
     }
@@ -962,8 +1024,14 @@ extern void SEInvokeSwiftArm64(void *function,
     [invocation retainArguments];
     for (NSUInteger index = 0; index < arguments.count; index++) {
         id value = arguments[index];
-        const char *type = [signature getArgumentTypeAtIndex:index + 2];
-        while (strchr("rnNoORV", type[0]) != NULL) { type++; }
+        const char *type = SESkipTypeQualifiers([signature getArgumentTypeAtIndex:index + 2]);
+        if (value != NSNull.null && (strncmp(type, "@?", 2) == 0 || (*type == '#' && !object_isClass(value)))) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"SwiftEval.ObjC" code:12
+                                         userInfo:@{NSLocalizedDescriptionKey: @"不支持该 block 或 Class 参数"}];
+            }
+            return nil;
+        }
         if (type[0] == '@' || type[0] == '#') {
             id object = value == NSNull.null ? nil : value;
             [invocation setArgument:&object atIndex:index + 2];
@@ -978,7 +1046,18 @@ extern void SEInvokeSwiftArm64(void *function,
             return nil;
         }
         NSNumber *number = value;
-#define SE_SET_SCALAR(TYPE, GETTER) do { TYPE scalar = number.GETTER; [invocation setArgument:&scalar atIndex:index + 2]; } while (0)
+// NSNumber 的窄整数访问器会截断或回绕，回读比对后再写入实参槽。
+#define SE_SET_SCALAR(TYPE, GETTER) do { \
+    TYPE scalar = number.GETTER; \
+    if (strchr("cCsSiIlLqQ", *type) && [number compare:@(scalar)] != NSOrderedSame) { \
+        if (error) { \
+            *error = [NSError errorWithDomain:@"SwiftEval.ObjC" code:15 \
+                                     userInfo:@{NSLocalizedDescriptionKey: @"整数参数超出目标类型范围或含小数"}]; \
+        } \
+        return nil; \
+    } \
+    [invocation setArgument:&scalar atIndex:index + 2]; \
+} while (0)
         switch (type[0]) {
         case 'B': SE_SET_SCALAR(BOOL, boolValue); break;
         case 'c': SE_SET_SCALAR(char, charValue); break;
@@ -1006,38 +1085,7 @@ extern void SEInvokeSwiftArm64(void *function,
     // 完成所有参数写入后执行调用。
     [invocation invoke];
 
-    const char *returnType = signature.methodReturnType;
-    while (strchr("rnNoORV", returnType[0]) != NULL) { returnType++; }
-    if (returnType[0] == 'v') { return @{@"isVoid": @YES, @"value": NSNull.null}; }
-    if (returnType[0] == '@' || returnType[0] == '#') {
-        __unsafe_unretained id value = nil;
-        [invocation getReturnValue:&value];
-        return @{@"isVoid": @NO, @"value": value ?: NSNull.null};
-    }
-#define SE_RETURN_SCALAR(TYPE) do { TYPE value = 0; [invocation getReturnValue:&value]; return @{@"isVoid": @NO, @"value": @(value)}; } while (0)
-    switch (returnType[0]) {
-    case 'B': SE_RETURN_SCALAR(BOOL);
-    case 'c': SE_RETURN_SCALAR(char);
-    case 'C': SE_RETURN_SCALAR(unsigned char);
-    case 's': SE_RETURN_SCALAR(short);
-    case 'S': SE_RETURN_SCALAR(unsigned short);
-    case 'i': SE_RETURN_SCALAR(int);
-    case 'I': SE_RETURN_SCALAR(unsigned int);
-    case 'l': SE_RETURN_SCALAR(long);
-    case 'L': SE_RETURN_SCALAR(unsigned long);
-    case 'q': SE_RETURN_SCALAR(long long);
-    case 'Q': SE_RETURN_SCALAR(unsigned long long);
-    case 'f': SE_RETURN_SCALAR(float);
-    case 'd': SE_RETURN_SCALAR(double);
-    default: break;
-    }
-#undef SE_RETURN_SCALAR
-    if (error != NULL) {
-        NSString *message = [NSString stringWithFormat:@"ObjC 返回编码 %s 暂不支持", returnType];
-        *error = [NSError errorWithDomain:@"SwiftEval.ObjC" code:13
-                                 userInfo:@{NSLocalizedDescriptionKey: message}];
-    }
-    return nil;
+    return @{@"isVoid": @(*returnType == 'v'), @"value": SEBoxInvocationReturn(invocation, signature)};
 }
 
 @end

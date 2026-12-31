@@ -8,23 +8,57 @@ SwiftEval.evaluate("MemoryGraphScanner.identifyObjects()")
 
 就能拿到这次调用的完整结果：原始返回值、可读文本、结构化 JSON，以及「有没有返回值」。
 
+## 为内部 Release 包生成注册代码
+
+从仓库根目录执行，**目录和单文件两种命令任选一条**。不需要给业务声明加注释或手写注册代码。
+
+```bash
+tool=LocalPods/DebugHelperManager/Classes/swift_eval/Generator/generate.sh
+
+# 递归扫描目录
+"$tool" Sawa/Extensions
+
+# 或者只扫描一个文件
+"$tool" Sawa/Extensions/Userdefaults+Extension.swift
+```
+
+### 文件生成在哪里
+
+| 输入方式 | 输出位置 |
+| --- | --- |
+| 传目录 | 输入目录下的 `SwiftEvalGenerated.swift` |
+| 传单个 Swift 文件 | 与源文件同级的 `SwiftEvalGenerated.swift` |
+| 指定 `--output` | 指定的文件路径，例如 `--output /tmp/SwiftEvalGenerated.swift` |
+
+上面两条命令都写入 **`Sawa/Extensions/SwiftEvalGenerated.swift`**。再次生成会替换同一路径的旧结果，不会累加。要保留整个目录的绑定，使用目录命令。脚本会打印实际输出路径，并拒绝覆盖非本工具生成的同名文件。
+
+### 从源码到运行时
+
+1. **收集文件**。传目录时递归收集非隐藏路径下的 Swift 文件，跳过本工具的生成物。按业务模块分别扫描，避免混入其他模块的源码。
+2. **解析和筛选**。SwiftSyntax 解析语法树，识别类型、扩展、属性、构造器和方法，保留条件编译分支。源码无法精确预测最终二进制裁掉的符号，因此对可能失去动态入口的成员生成直接调用，常规可由 ObjC 调用的成员优先走原有路径。
+3. **加入编译**。把生成文件加入业务声明所在模块的 Compile Sources，每个模块保留一份。脚本不会自动修改工程。若通过 Xcode 构建脚本生成，可指定 `--output "$DERIVED_FILE_DIR/SwiftEvalGenerated.swift"`，并将它声明为脚本输出和编译输入。
+4. **启用并确认**。生成文件在 `DEBUG`、`ADHOC` 或 `SWIFT_EVAL_BINDINGS` 条件下生效。内部 Release 包需要链接 SwiftEval 运行时，并在业务模块定义 `SWIFT_EVAL_BINDINGS`。首次查询时自动注册。在成员清单中查找带 `[generated]` 的 `isUpdateUser`，再执行 `UserDefaults.standard.isUpdateUser` 验证。
+
+当前常规 Release 配置未引入 DebugHelperManager。更多选项、跨模块接入和限制见 [生成器说明](Generator/README.md)。
+
 ## 先读：能做什么、不能做什么
 
 iOS 上没有 JIT，**不能执行任意 Swift 源码**（`let` / `if` / `for` / 闭包 / 定义类型都不支持）。
 本工具解析的是固定的一小套语法：`Type.method(实参)`、`name(实参)`（手动注册方法）、类型构造、
 链式调用、属性读取与赋值、字面量。
 
-调用分三条路径：
+调用分四条路径，生成绑定优先于动态发现。
 
 | 路径 | 覆盖范围 | 前提 |
 | --- | --- | --- |
 | **手动注册方法** | `SwiftEval.register(method:)` 暴露的任意闭包，支持位置 / 标签参数、`0x...` 对象地址实参；无需目标类型导出符号 | 调用方显式注册；DEBUG 代码里写闭包 |
+| **[SwiftSyntax 生成绑定](Generator/README.md)** | 计算属性、可写属性、方法、构造器、结构体、枚举和全局入口 | 将生成文件编入声明所在模块，直接调用，无需保留 Swift 方法符号 |
 | **Mach-O + Swift ABI** | 原生 Swift 的 `class func` / `static func` / 实例方法，以及 static / class 属性 getter；对象及基本数据类型参数；Swift 值或对象返回值 | arm64 真机；符号必须保留在已加载 Mach-O 中 |
 | **ObjC runtime** | ObjC / `@objc` 的类方法、实例方法和类型属性 getter；对象及整数、浮点、Bool 参数和返回值 | 成员在 ObjC runtime 可见 |
 
-对象实例的存储属性统一通过 `Mirror` 读取，并沿 `superclassMirror` 包含父类属性；读取存储属性不调用 getter、不走 KVC。仅当 Mirror 和 Swift 符号都找不到、且该成员是 ObjC runtime 明确声明的 `@property`（如 `UIViewController.view`）时，才回退到 KVC `value(forKey:)`，这一步会执行 getter。普通零参数方法不会被当作属性 getter 调用。
+未注册的对象实例存储属性通过 `Mirror` 读取，并沿 `superclassMirror` 包含父类属性；读取存储属性不调用 getter、不走 KVC。仅当 Mirror 和 Swift 符号都找不到、且该成员是 ObjC runtime 明确声明的 `@property`（如 `UIViewController.view`）时，才回退到 KVC `value(forKey:)`，这一步会执行 getter。普通零参数方法不会被当作属性 getter 调用。
 
-实例属性可写成 `0x1234.child.title = "new"`。求值器先沿链读取接收者，再通过 ObjC 已声明属性的 setter 或 Mach-O 中明确可见的 Swift setter 写入；右值类型仍需符合目标参数。只读属性、值类型实例、`nil` 接收者及无法安全调用的 setter 会报错。赋值表达式返回右侧的值。
+实例属性可写成 `0x1234.child.title = "new"`。求值器先沿链读取接收者，先尝试生成的 setter，再通过 ObjC 已声明属性的 setter 或 Mach-O 中明确可见的 Swift setter 写入；右值类型仍需符合目标参数。只读属性、值类型实例、`nil` 接收者及无法安全调用的 setter 会报错。赋值表达式返回右侧的值。
 
 **自动发现是默认路径，无需注册**：工具遍历当前进程已加载镜像的 `LC_SYMTAB`，
 demangle 后按类型、方法名、参数标签及数量选出唯一符号，再使用实际加载地址调用。
@@ -45,7 +79,7 @@ default-argument generator。`Type().instanceMethod()` 也受支持。
 Swift metadata 解决的是另一类问题：`__swift5_types` 可恢复 nominal type、父上下文和 metadata accessor，
 `__swift5_fieldmd` 可恢复存储字段信息；class vtable / method descriptor 也可能持有方法实现地址。
 但 Swift ABI 的 `MethodDescriptor` 不保存方法名、参数标签和完整签名，因此 Release Strip 后即使仍能取得地址，
-也无法可靠还原成可输入的 `foo(bar:)`。这时应使用 `SwiftEval.register(method:)` 显式注册入口，或将成员暴露给 ObjC runtime。
+也无法可靠还原成可输入的 `foo(bar:)`。这时可用 [SwiftSyntax 工具](Generator/README.md) 生成强类型绑定、使用 `SwiftEval.register(method:)` 显式注册入口，或将成员暴露给 ObjC runtime。
 
 #### 符号裁剪后还能从哪些 section 取得信息
 

@@ -73,7 +73,7 @@ private struct EvalLexer {
         var tokens: [Token] = []
         while let character = current {
             let start = index
-            if character == " " || character == "\n" || character == "\t" || character == "\r" {
+            if character.isWhitespace {
                 advance()
                 continue
             }
@@ -125,7 +125,7 @@ private struct EvalLexer {
 
     /// 丢弃从 `//` 到换行（不含换行）的内容，换行会在下一轮作为普通空白消费。
     private mutating func skipLineComment() {
-        while let character = current, character != "\n" { advance() }
+        while let character = current, !character.isNewline { advance() }
     }
 
     /// 判断 ASCII 十进制数字；表达式语言不接受全角数字和科学计数法。
@@ -176,7 +176,6 @@ private struct EvalLexer {
                 throw EvalError(kind: .syntax, message: "第 \(start) 个字符的 '-' 后面不是数字")
             }
         }
-        let sign: Int64 = negative ? -1 : 1
         if current == "0", let next = peek(), next == "x" || next == "X" {
             guard !negative else {
                 throw EvalError(kind: .syntax, message: "第 \(start) 个字符的对象地址不能为负数")
@@ -205,15 +204,15 @@ private struct EvalLexer {
                 text.append(character)
                 advance()
             }
-            guard let number = Double(text) else {
+            guard let number = Double(text), number.isFinite else {
                 throw EvalError(kind: .syntax, message: "第 \(start) 个字符的浮点字面量不合法")
             }
             return Token(kind: .double(negative ? -number : number), offset: start)
         }
-        guard !text.isEmpty, let number = Int64(text) else {
+        guard !text.isEmpty, let number = Int64(negative ? "-" + text : text) else {
             throw EvalError(kind: .syntax, message: "第 \(start) 个字符的整数超出 Int64 或不合法")
         }
-        return Token(kind: .integer(sign * number), offset: start)
+        return Token(kind: .integer(number), offset: start)
     }
 
     /// 判断对象地址字面量可接受的 ASCII 十六进制位。
@@ -260,6 +259,8 @@ struct EvalParser {
     /// 下一个待归约 token 的下标。
     private var index: Int = 0
 
+    private var nesting = 0
+
     /// 先完成词法分析再创建解析器；词法错误在此阶段原样上抛，避免半初始化状态。
     init(source: String) throws {
         // 先完成词法分析再创建解析器；词法错误在此阶段原样上抛，避免半初始化状态。
@@ -298,8 +299,15 @@ struct EvalParser {
 
     /// 解析主体后的零个或多个 `.member` 后缀，并以左结合方式构造链式访问 AST。
     private mutating func parseExpression() throws -> EvalNode {
+        // 同时限制递归解析和左结合成员链，避免解释 AST 时耗尽线程栈。
+        let parentDepth = nesting
+        defer { nesting = parentDepth }
+        nesting += 1
+        guard nesting <= 48 else { throw syntaxError("表达式嵌套过深") }
         var node = try parsePrimary()
         while match(".") {
+            nesting += 1
+            guard nesting <= 48 else { throw syntaxError("成员链过长") }
             guard case .identifier(let name) = current.kind else {
                 throw syntaxError("'.' 后面必须是方法名或属性名")
             }
@@ -374,6 +382,10 @@ struct EvalParser {
     private mutating func parseCollection(start: Int) throws -> EvalNode {
         advance()
         if match("]") { return .literal(.array([]), start) }
+        if match(":") {
+            guard match("]") else { throw syntaxError("空字典应写作 [:]") }
+            return .literal(.dictionary([:]), start)
+        }
         let first = try parseExpression()
         if match(":") {
             // 首个元素是 "key: value"，整个字面量按字典解析
@@ -387,6 +399,7 @@ struct EvalParser {
                 }
                 advance()
                 guard match(":") else { throw syntaxError("字典字面量缺少 ':'") }
+                guard items[nextKey] == nil else { throw syntaxError("字典键重复") }
                 items[nextKey] = try parseLiteralAsValue()
             }
             guard match("]") else { throw syntaxError("字典字面量缺少 ']'") }
