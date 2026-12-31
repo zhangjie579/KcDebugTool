@@ -30,7 +30,7 @@ static uintptr_t KcCodeAddress(uintptr_t address) {
 
 // 不 suspend：暂停持有 malloc/ObjC runtime 锁的线程后再符号化，可能把监控线程一起锁死。
 // 栈随时变化，故仅提供 best-effort 快照；读取失败/优化省略 FP 时保留已有帧。
-static NSArray<NSString *> *KcReadStack(thread_t thread) {
+static NSArray<NSDictionary *> *KcReadFrames(thread_t thread, kern_return_t *readStatus) {
     uintptr_t pc = 0, fp = 0, lr = 0;
     kern_return_t result = KERN_FAILURE;
 #if defined(__arm64__)
@@ -58,9 +58,8 @@ static NSArray<NSString *> *KcReadStack(thread_t thread) {
     result = thread_get_state(thread, x86_THREAD_STATE32, (thread_state_t)&state, &count);
     if (result == KERN_SUCCESS) { pc = state.__eip; fp = state.__ebp; }
 #endif
-    if (result != KERN_SUCCESS) {
-        return @[[NSString stringWithFormat:@"<thread_get_state unavailable: %d>", result]];
-    }
+    *readStatus = result;
+    if (result != KERN_SUCCESS) return @[];
     uintptr_t addresses[64];
     NSUInteger length = 0;
     if (pc) addresses[length++] = KcCodeAddress(pc);
@@ -75,20 +74,51 @@ static NSArray<NSString *> *KcReadStack(thread_t thread) {
         if (frame.previous <= fp || frame.previous - fp > 1024 * 1024) break;
         fp = frame.previous;
     }
-    NSMutableArray *symbols = [NSMutableArray array];
+    NSMutableArray *frames = [NSMutableArray array];
     for (NSUInteger i = 0; i < length; i++) {
         Dl_info info = {0};
         uintptr_t address = addresses[i];
         // 返回地址可能位于函数边界，查询其前一个字节以定位调用者。
         dladdr((void *)(i && address ? address - 1 : address), &info);
-        NSString *image = info.dli_fname ? [@(info.dli_fname) lastPathComponent] : @"?";
-        [symbols addObject:[NSString stringWithFormat:@"%02lu %@ base=0x%llx 0x%llx %s + %llu",
-                            (unsigned long)i, image, (unsigned long long)(uintptr_t)info.dli_fbase,
-                            (unsigned long long)address, info.dli_sname ?: "<unsymbolicated>",
-                            (unsigned long long)(info.dli_saddr ? address - (uintptr_t)info.dli_saddr : 0)]];
+        [frames addObject:@{@"imagePath": info.dli_fname ? (@(info.dli_fname) ?: @"") : @"",
+                            @"symbol": info.dli_sname ? (@(info.dli_sname) ?: @"") : @"",
+                            @"base": @((uintptr_t)info.dli_fbase), @"address": @(address),
+                            @"symbolOffset": @(info.dli_saddr ? address - (uintptr_t)info.dli_saddr : 0)}];
+    }
+    return frames;
+}
+
+static NSArray<NSString *> *KcReadStack(thread_t thread) {
+    kern_return_t status;
+    NSArray<NSDictionary *> *frames = KcReadFrames(thread, &status);
+    if (status != KERN_SUCCESS) {
+        return @[[NSString stringWithFormat:@"<thread_get_state unavailable: %d>", status]];
+    }
+    NSMutableArray<NSString *> *symbols = [NSMutableArray array];
+    for (NSDictionary *frame in frames) {
+        NSString *path = frame[@"imagePath"], *symbol = frame[@"symbol"];
+        [symbols addObject:[NSString stringWithFormat:@"%02lu %@ base=0x%llx 0x%llx %@ + %llu",
+                            (unsigned long)symbols.count, path.length ? path.lastPathComponent : @"?",
+                            [frame[@"base"] unsignedLongLongValue], [frame[@"address"] unsignedLongLongValue],
+                            symbol.length ? symbol : @"<unsymbolicated>", [frame[@"symbolOffset"] unsignedLongLongValue]]];
     }
     if (!symbols.count) [symbols addObject:@"<no frames available>"];
     return symbols;
+}
+
+NSDictionary *KcSampleThread(thread_t thread) {
+    thread_basic_info_data_t basic;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    NSMutableDictionary *sample = [NSMutableDictionary dictionary];
+    if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&basic, &count) == KERN_SUCCESS) {
+        sample[@"cpuTime"] = @(basic.user_time.seconds + basic.system_time.seconds +
+            (basic.user_time.microseconds + basic.system_time.microseconds) / 1000000.0);
+        sample[@"threadState"] = @(basic.run_state);
+    }
+    kern_return_t status;
+    sample[@"frames"] = KcReadFrames(thread, &status);
+    sample[@"readStatus"] = @(status);
+    return sample;
 }
 
 NSDictionary<NSNumber *, NSDictionary *> *KcSampleThreads(void) {
